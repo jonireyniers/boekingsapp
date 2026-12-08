@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Boekingsapp Lokeren — Boek de eerste vrije plek</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="site-header">
+  <h1>Boekingsapp Lokeren</h1>
+  <p class="tagline">Boek de eerste vrije plek — zonder te bellen.</p>
+  <p class="demo-banner"><strong>Voorbeelddata:</strong> de zaken hieronder zijn demo-zaken uit Lokeren, zodat je de app meteen kan uitproberen. Je eigen zaak aanmelden kan via “Voor zaken”. Boekingen worden in je eigen browser bewaard (localStorage) en zijn alleen op dit apparaat zichtbaar.</p>
+</header>
+
+<nav class="tabs" id="tabs">
+  <button data-tab="boeken" class="active">Boeken</button>
+  <button data-tab="eerstvrij">Eerst vrij</button>
+  <button data-tab="mijn">Mijn boekingen</button>
+  <button data-tab="zaken">Voor zaken</button>
+  <button data-tab="dashboard">Dashboard</button>
+  <button data-tab="prijzen">Prijzen</button>
+</nav>
+
+<main>
+  <!-- BOEKEN -->
+  <section id="tab-boeken" class="tab-panel active">
+    <h2>Boek een afspraak</h2>
+    <p class="muted">Kies een zaak, daarna een dienst, een dag en een tijdstip. Een geboekt moment is meteen bezet voor iedereen.</p>
+    <div id="business-list" class="grid two"></div>
+    <div id="booking-flow"></div>
+  </section>
+
+  <!-- EERST VRIJ -->
+  <section id="tab-eerstvrij" class="tab-panel">
+    <h2>Eerst vrij</h2>
+    <p class="muted">Geen voorkeur voor een zaak? Kies een type en wij tonen de eerste vrije plekken in Lokeren, te beginnen met het eerst beschikbare moment.</p>
+    <div class="card">
+      <form id="firstfree-form">
+        <div class="field">
+          <label for="ff-type">Waar wil je naartoe?</label>
+          <select id="ff-type">
+            <option value="alle">Alles — kapper, salon en restaurant</option>
+            <option value="kapper">Kapper</option>
+            <option value="schoonheidssalon">Schoonheidssalon</option>
+            <option value="restaurant">Restaurant</option>
+          </select>
+        </div>
+        <button type="submit">Zoek eerste vrije plekken</button>
+      </form>
+    </div>
+    <div id="firstfree-results"></div>
+  </section>
+
+  <!-- MIJN BOEKINGEN -->
+  <section id="tab-mijn" class="tab-panel">
+    <h2>Mijn boekingen</h2>
+    <p class="muted">Zoek je boekingen op met het telefoonnummer of e-mailadres waarmee je geboekt hebt. Je kan een boeking hier ook zelf annuleren.</p>
+    <div class="card">
+      <form id="mybookings-form">
+        <div class="field">
+          <label for="my-query">Telefoonnummer of e-mailadres</label>
+          <input id="my-query" type="text" required placeholder="bv. 0470 12 34 56 of je@voorbeeld.be">
+        </div>
+        <button type="submit">Zoek mijn boekingen</button>
+      </form>
+    </div>
+    <div id="mybookings-results"></div>
+  </section>
+
+  <!-- VOOR ZAKEN -->
+  <section id="tab-zaken" class="tab-panel">
+    <h2>Voor zaken: meld je aan</h2>
+    <p class="muted">Meld je zaak aan en stel daarna je diensten en openingsuren in via het dashboard. Klanten kunnen dan meteen online boeken.</p>
+    <div class="card price-card">
+      <div class="amount">€30 <span>per maand (excl. btw)</span></div>
+      <p class="muted">Eerst 30 dagen gratis testen &middot; Geen commissie &middot; Maandelijks opzegbaar</p>
+      <p><button class="secondary" data-action="goto-tab" data-tab="prijzen">Bekijk alle prijsinfo</button></p>
+    </div>
+    <div class="card">
+      <form id="register-form">
+        <div class="field">
+          <label for="reg-name">Naam van je zaak</label>
+          <input id="reg-name" type="text" required placeholder="bv. Kapsalon Janssen">
+        </div>
+        <div class="field">
+          <label for="reg-type">Type zaak</label>
+          <select id="reg-type" required>
+            <option value="kapper">Kapper</option>
+            <option value="schoonheidssalon">Schoonheidssalon</option>
+            <option value="restaurant">Restaurant</option>
+            <option value="andere">Andere</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="reg-contact">Contactpersoon</label>
+          <input id="reg-contact" type="text" required placeholder="Je naam">
+        </div>
+        <div class="field">
+          <label for="reg-email">E-mailadres</label>
+          <input id="reg-email" type="email" required placeholder="je@zaak.be">
+        </div>
+        <div class="field">
+          <label for="reg-phone">Telefoonnummer</label>
+          <input id="reg-phone" type="tel" required placeholder="bv. 0470 12 34 56">
+        </div>
+        <div class="field">
+          <label for="reg-address">Adres (optioneel)</label>
+          <input id="reg-address" type="text" placeholder="bv. Dorpstraat 1, 9160 Lokeren">
+        </div>
+        <button type="submit">Meld mijn zaak aan</button>
+      </form>
+    </div>
+    <div id="register-result"></div>
+  </section>
+
+  <!-- DASHBOARD -->
+  <section id="tab-dashboard" class="tab-panel">
+    <h2>Dashboard voor zaken</h2>
+    <p class="muted">Bekijk je komende boekingen, bevestig of annuleer ze, en beheer je diensten en openingsuren.</p>
+    <div class="card">
+      <div class="field">
+        <label for="dash-select">Kies je zaak</label>
+        <select id="dash-select"></select>
+      </div>
+    </div>
+    <div id="dashboard-content"></div>
+  </section>
+
+  <!-- PRIJZEN -->
+  <section id="tab-prijzen" class="tab-panel">
+    <h2>Prijzen</h2>
+    <div class="card price-card">
+      <div class="amount">€30 <span>per maand (excl. btw)</span></div>
+      <ul class="price-list" style="text-align:left; max-width:420px; margin: 16px auto 0;">
+        <li>30 dagen gratis testen — geen betaalgegevens nodig</li>
+        <li>Geen commissie op je boekingen</li>
+        <li>Maandelijks opzegbaar</li>
+        <li>Onbeperkt diensten, boekingen en klanten</li>
+        <li>Je eigen boekingspagina voor je zaak</li>
+      </ul>
+      <p style="margin-top: 20px;"><button data-action="goto-tab" data-tab="zaken">Meld je zaak aan</button></p>
+    </div>
+    <p class="muted">Na de gratis testperiode van 30 dagen betaal je €30 per maand (excl. btw). Je kan elke maand opzeggen, er is geen opzegtermijn en geen commissie op boekingen.</p>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <p>Boekingsapp Lokeren — demo-versie. Boekingen en zaken worden alleen in je eigen browser bewaard (localStorage). De echte versie met gedeelde boekingen draait in de hosted versie.</p>
+  <button class="secondary small" data-action="reset-demo">Herstel voorbeelddata</button>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>
