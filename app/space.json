@@ -1,0 +1,9 @@
+{
+  "description": "A real booking product for hairdressers, salons and restaurants in Lokeren, Belgium: businesses register and add services and opening hours, customers book the first available appointment, and businesses manage their bookings.",
+  "entry": "client/dist/index.html",
+  "managedCronJobs": [],
+  "name": "Boekingsapp Lokeren Productversie",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "boekingsapp-lokeren-productversie"
+}
