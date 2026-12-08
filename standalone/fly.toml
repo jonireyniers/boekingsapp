@@ -1,0 +1,26 @@
+# fly.toml — Fly.io-configuratie voor Boekingsapp Lokeren (standalone)
+# App-naam is een placeholder: pas aan naar de naam die je bij `fly launch`
+# kiest (of laat `fly launch` hem genereren).
+
+app = "boekingsapp-lokeren"
+primary_region = "ams"
+
+[env]
+  PORT = "3000"
+
+# Migraties automatisch draaien vóór elke deploy.
+# DATABASE_URL moet vooraf als secret gezet zijn:
+#   fly secrets set DATABASE_URL="postgres://..."
+[deploy]
+  release_command = "node server/dist/migrate.js"
+
+[http_service]
+  internal_port = 3000
+  force_https = true
+  auto_stop_machines = true
+  auto_start_machines = true
+  min_machines_running = 0
+
+[[vm]]
+  memory_mb = 256
+  size = "shared-cpu-1x"

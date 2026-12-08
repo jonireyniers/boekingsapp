@@ -1,0 +1,47 @@
+# render.yaml — Render Blueprint voor Boekingsapp Lokeren (standalone)
+#
+# Gebruik (zie README, sectie "Deploy naar Render"):
+#   Render-dashboard → New → Blueprint → repo jonireyniers/boekingsapp
+#   → Blueprint Path: standalone/render.yaml
+# Render vraagt dan om de waarde van DATABASE_URL (sync: false hieronder):
+# vul daar de connection string van je Neon-database in.
+#
+# Waarom dit bestand in een subdirectory kan staan:
+# Render zoekt een Blueprint standaard als `render.yaml` in de repo-root,
+# maar sinds februari 2026 kun je bij het aanmaken van een Blueprint een
+# eigen pad opgeven ("Blueprint Path"). Zie Render-docs "Blueprints":
+# https://render.com/docs/infrastructure-as-code en changelog
+# https://render.com/changelog/blueprints-now-support-custom-filenames-and-paths
+#
+# rootDir / dockerfilePath / dockerContext (Render Blueprint-spec,
+# https://render.com/docs/blueprint-spec, geraadpleegd 2026-12-08):
+# - `rootDir` is de root-map van de service binnen de repo (hier: de
+#   standalone-app). Wijzigingen buiten die map triggeren geen build.
+# - `dockerfilePath` en `dockerContext` zijn relatief ten opzichte van
+#   `rootDir` (dus ./Dockerfile = standalone/Dockerfile, . = standalone/).
+#   Let op: sommige oudere blogposts zeggen dat ze relatief zijn t.o.v. de
+#   repo-root; de actuele officiële spec zegt rootDir, dus dat volgen we.
+# - `dockerCommand` is weggelaten: Render gebruikt dan het CMD uit de
+#   Dockerfile (node server/dist/server.js), en dat klopt al.
+# - `preDeployCommand` is weggelaten: dat is alleen beschikbaar op betaalde
+#   webservices, niet op het gratis plan. Migraties draaien daarom
+#   handmatig via de Render Shell (zie README).
+# - `PORT` is bewust géén env var: Render kent zelf een poort toe en de
+#   server leest process.env.PORT. Een vaste PORT=3000 zou de health check
+#   breken.
+
+services:
+  - type: web
+    name: boekingsapp-lokeren
+    runtime: docker
+    plan: free
+    region: frankfurt
+    rootDir: standalone
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: NODE_ENV
+        value: production
