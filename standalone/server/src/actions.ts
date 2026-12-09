@@ -606,7 +606,7 @@ function applyExactMatch(state: AiState, lastUserText: string): AiState {
   return next;
 }
 
-// --- Tijdvenster uit gewone taal ("na 16 uur", "voor 12 uur", ...) ---------
+// --- Tijdvenster uit gewone taal ("na 16 uur", "voor 12 uur", "om 16 uur", ...) ---------
 // Eén uurdeel: "16", "16:30", "16.30", "16u" of "16u30" -> minuten vanaf
 // middernacht, of null bij een ongeldig uur.
 const HOUR_PART = "(\\d{1,2})(?:[.:](\\d{2})|u(\\d{2})?)?";
@@ -653,6 +653,13 @@ export function parseTimeWindow(text: string): { afterMin: number | null; before
   // "voor 12 uur" / "vóór 12:00".
   if (beforeMin === null) {
     beforeMin = matchHour(new RegExp(`\\bv[oó][oó]r\\s+${HOUR_PART}\\s*(?:uur|u\\b)?`), lower);
+  }
+  // "om 16 uur" / "om 16:00" / "om 16u" / "rond 16 uur": een exact
+  // tijdstip — zoek vanaf dat uur. (Dit was het gat: "om 16 u" werd
+  // helemaal genegeerd, waardoor het voorstel het vroegste slot van de
+  // dag werd in plaats van 16:00.)
+  if (afterMin === null) {
+    afterMin = matchHour(new RegExp(`\\b(?:om|rond)\\s+${HOUR_PART}\\s*(?:uur|u\\b)?`), lower);
   }
   // Dagdelen, alleen als de grens nog leeg is.
   if (afterMin === null && /'s avonds|vanavond/.test(lower)) afterMin = 18 * 60;
