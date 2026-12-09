@@ -255,6 +255,15 @@ export interface SlotInfo {
   staffName: string | null;
 }
 
+/** Tijdvenster in minuten vanaf middernacht (Brusselse wandklok): alleen
+ *  slots waarvan de starttijd in [afterMin, beforeMin) valt, tellen mee.
+ *  Beide grenzen zijn optioneel; ontbreekt een grens, dan is er aan die
+ *  kant geen beperking. */
+export interface TimeWindow {
+  afterMin?: number | null;
+  beforeMin?: number | null;
+}
+
 /** Splits a window at its break (if any) into one or two sub-windows. */
 function splitWindow(w: OpeningWindow): { openMin: number; closeMin: number }[] {
   if (w.breakStartMin == null || w.breakEndMin == null) {
@@ -303,6 +312,7 @@ export function slotsFor(
   blocked: BlockedSpan[],
   nowMs: number,
   staffId?: number,
+  timeWindow?: TimeWindow,
 ): SlotInfo[] {
   const windows = biz.windowsByWeekday.get(weekdayOf(dateStr));
   if (!windows || windows.length === 0) return [];
@@ -315,6 +325,9 @@ export function slotsFor(
   for (const w of windows) {
     for (const part of splitWindow(w)) {
       for (let t = part.openMin; t + durationMin <= part.closeMin; t += SLOT_STEP_MIN) {
+        // Tijdvenster (bv. "na 16 uur"): alleen slots die in het venster starten.
+        if (timeWindow?.afterMin != null && t < timeWindow.afterMin) continue;
+        if (timeWindow?.beforeMin != null && t >= timeWindow.beforeMin) continue;
         const startsAtMs = brusselsToMs(dateStr, t);
         if (startsAtMs <= earliest) continue;
         const endsAtMs = startsAtMs + durationMin * 60_000;
@@ -358,7 +371,9 @@ export function slotsFor(
   return out.sort((a, b) => a.startsAtMs - b.startsAtMs);
 }
 
-/** First free slot for a business + duration within the horizon, or null. */
+/** First free slot for a business + duration within the horizon, or null.
+ *  Met een tijdvenster telt alleen een slot waarvan de starttijd in het
+ *  venster valt. */
 export function firstFreeSlot(
   biz: BizData,
   durationMin: number,
@@ -367,18 +382,27 @@ export function firstFreeSlot(
   nowMs: number,
   onlyDateStr?: string,
   staffId?: number,
+  timeWindow?: TimeWindow,
 ): SlotInfo | null {
   const today = dateStrOf(brusselsDateOf(nowMs));
   if (onlyDateStr) {
     return (
-      slotsFor(biz, durationMin, onlyDateStr, bookings, blocked, nowMs, staffId).find((s) => s.freeSeats > 0) ??
-      null
+      slotsFor(biz, durationMin, onlyDateStr, bookings, blocked, nowMs, staffId, timeWindow).find(
+        (s) => s.freeSeats > 0,
+      ) ?? null
     );
   }
   for (let day = 0; day < HORIZON_DAYS; day++) {
-    const first = slotsFor(biz, durationMin, addDays(today, day), bookings, blocked, nowMs, staffId).find(
-      (s) => s.freeSeats > 0,
-    );
+    const first = slotsFor(
+      biz,
+      durationMin,
+      addDays(today, day),
+      bookings,
+      blocked,
+      nowMs,
+      staffId,
+      timeWindow,
+    ).find((s) => s.freeSeats > 0);
     if (first) return first;
   }
   return null;

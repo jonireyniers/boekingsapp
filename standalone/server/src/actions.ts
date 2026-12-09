@@ -28,6 +28,7 @@ import {
   type BookingSpan,
   type CategoryId,
   type StaffMember,
+  type TimeWindow,
   weekdayOf,
 } from "./engine.js";
 import type { Db } from "./db.js";
@@ -510,7 +511,9 @@ interface Candidate {
   staffName: string | null;
 }
 
-/** Soonest free slot across all active businesses offering this template service. */
+/** Soonest free slot across all active businesses offering this template service.
+ *  Met een tijdvenster telt alleen een slot waarvan de starttijd in het
+ *  venster valt. */
 async function findEarliestCandidate(
   db: Db,
   catId: CategoryId,
@@ -518,6 +521,7 @@ async function findEarliestCandidate(
   nowMs: number,
   onlyDateStr?: string,
   staffId?: number,
+  timeWindow?: TimeWindow,
 ): Promise<Candidate | null> {
   let bizRows = await db
     .select()
@@ -545,7 +549,16 @@ async function findEarliestCandidate(
     const linkedIds = staffData.serviceStaffIds.get(service.id) ?? [];
     if (staffId !== undefined && linkedIds.length > 0 && !linkedIds.includes(staffId)) continue;
     const data = bizDataForService(avail, service, staffData);
-    const slot = firstFreeSlot(data, service.durationMin, avail.bookings, avail.blocked, nowMs, onlyDateStr, staffId);
+    const slot = firstFreeSlot(
+      data,
+      service.durationMin,
+      avail.bookings,
+      avail.blocked,
+      nowMs,
+      onlyDateStr,
+      staffId,
+      timeWindow,
+    );
     if (slot && (!best || slot.startsAtMs < best.slotMs)) {
       best = { avail, service, slotMs: slot.startsAtMs, staffId: slot.staffId, staffName: slot.staffName };
     }
@@ -566,6 +579,10 @@ interface AiState {
   templateId: string | null;
   timing: TimingPref | null;
   name: string | null;
+  /** Tijdvenster in minuten vanaf middernacht (null = geen grens): bv. "na
+   *  16 uur" -> afterMin 960. Blijft bewaard over beurten heen. */
+  afterMin: number | null;
+  beforeMin: number | null;
 }
 
 function applyExactMatch(state: AiState, lastUserText: string): AiState {
@@ -587,6 +604,76 @@ function applyExactMatch(state: AiState, lastUserText: string): AiState {
   else if (t === "morgen") next.timing = "tomorrow";
   else if (t === "deze week") next.timing = "this_week";
   return next;
+}
+
+// --- Tijdvenster uit gewone taal ("na 16 uur", "voor 12 uur", ...) ---------
+// Eén uurdeel: "16", "16:30", "16.30", "16u" of "16u30" -> minuten vanaf
+// middernacht, of null bij een ongeldig uur.
+const HOUR_PART = "(\\d{1,2})(?:[.:](\\d{2})|u(\\d{2})?)?";
+
+function hourToMin(h: string | undefined, m1: string | undefined, m2: string | undefined): number | null {
+  if (h === undefined) return null;
+  const hour = Number(h);
+  const min = Number(m1 ?? m2 ?? "0");
+  if (hour < 0 || hour > 23 || min < 0 || min > 59) return null;
+  return hour * 60 + min;
+}
+
+function matchHour(re: RegExp, text: string): number | null {
+  const m = text.match(re);
+  return m ? hourToMin(m[1], m[2], m[3]) : null;
+}
+
+/** Haalt een tijdvenster uit één gebruikersbericht (kleine letters).
+ *  Generiek: elk uur, niet alleen 16:00. Geeft { afterMin, beforeMin }
+ *  met null waar de gebruiker geen grens noemde. Expliciete uren winnen
+ *  van dagdelen; een dagdeel vult alleen een nog lege grens in. */
+export function parseTimeWindow(text: string): { afterMin: number | null; beforeMin: number | null } {
+  const lower = text.toLowerCase();
+  let afterMin: number | null = null;
+  let beforeMin: number | null = null;
+
+  // "tussen 10 en 12 uur" / "van 10 tot 12 uur" eerst: dat is een
+  // gesloten venster en wint van losse "na"/"voor" in dezelfde zin.
+  const between = lower.match(
+    new RegExp(`\\btussen\\s+${HOUR_PART}\\s*(?:uur|u\\b)?\\s+en\\s+${HOUR_PART}\\s*(?:uur|u\\b)?`),
+  );
+  const fromTo = lower.match(
+    new RegExp(`\\bvan\\s+${HOUR_PART}\\s*(?:uur|u\\b)?\\s+tot\\s+${HOUR_PART}\\s*(?:uur|u\\b)?`),
+  );
+  const range = between ?? fromTo;
+  if (range) {
+    afterMin = hourToMin(range[1], range[2], range[3]);
+    beforeMin = hourToMin(range[4], range[5], range[6]);
+  }
+  // "na 16 uur" / "vanaf 16:30" / "na 16u" / "na 18u30".
+  if (afterMin === null) {
+    afterMin = matchHour(new RegExp(`\\b(?:na|vanaf)\\s+${HOUR_PART}\\s*(?:uur|u\\b)?`), lower);
+  }
+  // "voor 12 uur" / "vóór 12:00".
+  if (beforeMin === null) {
+    beforeMin = matchHour(new RegExp(`\\bv[oó][oó]r\\s+${HOUR_PART}\\s*(?:uur|u\\b)?`), lower);
+  }
+  // Dagdelen, alleen als de grens nog leeg is.
+  if (afterMin === null && /'s avonds|vanavond/.test(lower)) afterMin = 18 * 60;
+  if (beforeMin === null && /'s ochtends|'s morgens|in de ochtend/.test(lower)) beforeMin = 12 * 60;
+  if (afterMin === null && beforeMin === null && /'s middags|in de middag/.test(lower)) {
+    afterMin = 12 * 60;
+    beforeMin = 18 * 60;
+  }
+  return { afterMin, beforeMin };
+}
+
+/** Menselijke weergave van een tijdvenster, bv. " vanaf 16:00" of
+ *  " tussen 10:00 en 12:00". Lege string als er geen venster is. */
+export function formatTimeWindow(state: { afterMin: number | null; beforeMin: number | null }): string {
+  const { afterMin, beforeMin } = state;
+  if (afterMin != null && beforeMin != null) {
+    return ` tussen ${hmOf(afterMin)} en ${hmOf(beforeMin)}`;
+  }
+  if (afterMin != null) return ` vanaf ${hmOf(afterMin)}`;
+  if (beforeMin != null) return ` vóór ${hmOf(beforeMin)}`;
+  return "";
 }
 
 function keywordExtract(
@@ -642,6 +729,19 @@ function keywordExtract(
   if (!next.name) {
     const m = userText.match(/(?:mijn naam is|ik heet|naam is)\s+([A-ZÀ-Ÿ][a-zà-ÿ]+(?:\s+[A-ZÀ-Ÿ][a-zà-ÿ]+)?)/);
     if (m?.[1]) next.name = m[1];
+  }
+  // Tijdvenster uit het laatste gebruikersbericht ("na 16 uur", "voor 12
+  // uur", "'s avonds", ...). Staat er een grens in, dan vervangt die het
+  // hele venster — zo kan de gebruiker het ook nog bijstellen. Staat er
+  // geen grens in (bv. alleen een behandelingskeuze), dan blijft het
+  // venster uit de eerdere beurten bewaard.
+  const lastUser = [...messages].reverse().find((m) => m.role === "user");
+  if (lastUser) {
+    const win = parseTimeWindow(lastUser.content);
+    if (win.afterMin !== null || win.beforeMin !== null) {
+      next.afterMin = win.afterMin;
+      next.beforeMin = win.beforeMin;
+    }
   }
   return next;
 }
@@ -1116,6 +1216,8 @@ const aiChatRequest = z.object({
       templateId: z.string().max(40).nullable().optional(),
       timing: timingPref.nullable().optional(),
       name: z.string().max(80).nullable().optional(),
+      afterMin: z.number().int().min(0).max(1439).nullable().optional(),
+      beforeMin: z.number().int().min(0).max(1439).nullable().optional(),
     })
     .optional(),
 });
@@ -1127,6 +1229,8 @@ async function aiChat(db: Db, rawArgs: unknown) {
     templateId: args.state?.templateId ?? null,
     timing: args.state?.timing ?? null,
     name: args.state?.name ?? null,
+    afterMin: args.state?.afterMin ?? null,
+    beforeMin: args.state?.beforeMin ?? null,
   };
   // Deterministische extractie (geen LLM in de standalone-versie).
   state = keywordExtract(args.messages, state);
@@ -1167,7 +1271,10 @@ async function aiChat(db: Db, rawArgs: unknown) {
       const today = dateStrOf(brusselsDateOf(nowMs));
       const onlyDate =
         state.timing === "today" ? today : state.timing === "tomorrow" ? addDays(today, 1) : undefined;
-      const best = await findEarliestCandidate(db, state.category, state.templateId, nowMs, onlyDate);
+      const best = await findEarliestCandidate(db, state.category, state.templateId, nowMs, onlyDate, undefined, {
+        afterMin: state.afterMin,
+        beforeMin: state.beforeMin,
+      });
       if (best) {
         proposal = {
           businessId: best.avail.biz.id,
@@ -1179,12 +1286,14 @@ async function aiChat(db: Db, rawArgs: unknown) {
           durationMin: best.service.durationMin,
           priceCents: best.service.priceCents,
         };
-        assistantMessage = `Goed nieuws — ik heb de eerste vrije plek gevonden voor ${template.label.toLowerCase()}: ${best.avail.biz.name}. Bekijk hem hieronder en bevestig je boeking.`;
+        assistantMessage = `Goed nieuws — ik heb de eerste vrije plek gevonden voor ${template.label.toLowerCase()}${formatTimeWindow(state)}: ${best.avail.biz.name}. Bekijk hem hieronder en bevestig je boeking.`;
       } else {
         noAvailability = true;
         const whenText =
           state.timing === "today" ? "vandaag" : state.timing === "tomorrow" ? "morgen" : "de komende twee weken";
-        assistantMessage = `Er is ${whenText} helaas nergens een vrije plek voor ${template.label.toLowerCase()} in je buurt. Wil je een ander moment proberen?`;
+        assistantMessage = `Er is ${whenText} helaas nergens een vrije plek voor ${template.label.toLowerCase()}${formatTimeWindow(state)} in je buurt. Wil je een ander moment proberen?`;
+        // Alleen de timing resetten: het tijdvenster ("na 16 uur") blijft
+        // gelden als de gebruiker daarna een andere dag kiest.
         state = { ...state, timing: null };
       }
     }
