@@ -1,4 +1,4 @@
-// Standalone port of the Boekingsapp Lokeren server actions (Muse Spaces).
+// Standalone port of the Boekingsapp server actions (Muse Spaces).
 // Same zod validation, same Dutch error messages and same response shapes
 // as the source. Differences vs. the source:
 // - No @hatch/space-sdk: each action is a plain async handler `handler(db, args)`
@@ -9,7 +9,7 @@
 //   that was already the fallback in the source (same questions, quick
 //   replies and proposal).
 import { z } from "zod";
-import { and, asc, eq, gte, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray } from "drizzle-orm";
 import * as schema from "./schema.js";
 import {
   CATEGORIES,
@@ -27,6 +27,8 @@ import {
   type BlockedSpan,
   type BookingSpan,
   type CategoryId,
+  type StaffMember,
+  weekdayOf,
 } from "./engine.js";
 import type { Db } from "./db.js";
 
@@ -38,6 +40,8 @@ const okResponse = z.object({ ok: z.literal(true) });
 type BusinessRow = typeof schema.businesses.$inferSelect;
 type ServiceRow = typeof schema.services.$inferSelect;
 type BookingRow = typeof schema.bookings.$inferSelect;
+type StaffRow = typeof schema.staff.$inferSelect;
+type ReviewRow = typeof schema.reviews.$inferSelect;
 
 function hashAccessCode(slug: string, code: string): string {
   return sha256Hex(`${slug}:${code}`);
@@ -69,6 +73,74 @@ interface BizAvailability {
   blocked: BlockedSpan[];
 }
 
+interface StaffData {
+  staffByBusiness: Map<number, StaffRow[]>;
+  serviceStaffIds: Map<number, number[]>;
+  blocksByStaff: Map<number, BlockedSpan[]>;
+}
+
+/** Loads staff, service links and staff blocks for the given businesses. */
+async function loadStaffData(db: Db, businessIds: number[]): Promise<StaffData> {
+  const staffByBusiness = new Map<number, StaffRow[]>();
+  const serviceStaffIds = new Map<number, number[]>();
+  const blocksByStaff = new Map<number, BlockedSpan[]>();
+  if (businessIds.length === 0) return { staffByBusiness, serviceStaffIds, blocksByStaff };
+  const staffRows = await db
+    .select()
+    .from(schema.staff)
+    .where(inArray(schema.staff.businessId, businessIds));
+  for (const s of staffRows) {
+    const list = staffByBusiness.get(s.businessId) ?? [];
+    list.push(s);
+    staffByBusiness.set(s.businessId, list);
+  }
+  const staffIds = staffRows.map((s) => s.id);
+  if (staffIds.length > 0) {
+    const links = await db
+      .select()
+      .from(schema.serviceStaff)
+      .where(inArray(schema.serviceStaff.staffId, staffIds));
+    for (const l of links) {
+      const list = serviceStaffIds.get(l.serviceId) ?? [];
+      list.push(l.staffId);
+      serviceStaffIds.set(l.serviceId, list);
+    }
+    const blocks = await db
+      .select()
+      .from(schema.staffBlocks)
+      .where(inArray(schema.staffBlocks.staffId, staffIds));
+    for (const b of blocks) {
+      const list = blocksByStaff.get(b.staffId) ?? [];
+      list.push({ startsAtMs: b.startsAt, endsAtMs: b.endsAt });
+      blocksByStaff.set(b.staffId, list);
+    }
+  }
+  return { staffByBusiness, serviceStaffIds, blocksByStaff };
+}
+
+/** BizData for one service: the business windows/buffer plus the staff
+ *  linked to that service (empty = seat-based availability). */
+function bizDataForService(avail: BizAvailability, service: ServiceRow, staffData: StaffData): BizData {
+  const ids = staffData.serviceStaffIds.get(service.id) ?? [];
+  const staff: StaffMember[] = [];
+  for (const id of ids) {
+    const row = (staffData.staffByBusiness.get(avail.biz.id) ?? []).find((s) => s.id === id);
+    if (!row || !row.active) continue;
+    staff.push({
+      id: row.id,
+      name: row.name,
+      blocks: staffData.blocksByStaff.get(row.id) ?? [],
+      bookings: avail.bookings.filter((b) => b.staffId === row.id),
+    });
+  }
+  return { ...avail.data, staff };
+}
+
+/** Staff ids linked to a service (for toServiceOut). */
+function staffIdsForService(serviceId: number, staffData: StaffData): number[] {
+  return [...(staffData.serviceStaffIds.get(serviceId) ?? [])];
+}
+
 /** Loads opening hours, upcoming bookings and blocked periods for the given businesses. */
 async function loadAvailability(
   db: Db,
@@ -85,6 +157,10 @@ async function loadAvailability(
     .select()
     .from(schema.openingHours)
     .where(inArray(schema.openingHours.businessId, businessIds));
+  const serviceRows = await db
+    .select()
+    .from(schema.services)
+    .where(inArray(schema.services.businessId, businessIds));
   const bookingRows = await db
     .select()
     .from(schema.bookings)
@@ -102,25 +178,115 @@ async function loadAvailability(
       and(inArray(schema.blockedPeriods.businessId, businessIds), gte(schema.blockedPeriods.endsAt, nowMs)),
     );
   for (const biz of bizRows) {
-    const windowsByWeekday = new Map<number, { openMin: number; closeMin: number }[]>();
+    const windowsByWeekday = new Map<
+      number,
+      { openMin: number; closeMin: number; breakStartMin: number | null; breakEndMin: number | null }[]
+    >();
     for (const h of hourRows) {
       if (h.businessId !== biz.id) continue;
       const list = windowsByWeekday.get(h.weekday) ?? [];
-      list.push({ openMin: h.openMin, closeMin: h.closeMin });
+      list.push({
+        openMin: h.openMin,
+        closeMin: h.closeMin,
+        breakStartMin: h.breakStartMin,
+        breakEndMin: h.breakEndMin,
+      });
       windowsByWeekday.set(h.weekday, list);
     }
     out.set(biz.id, {
       biz,
-      data: { id: biz.id, seats: biz.seats, windowsByWeekday },
+      data: { id: biz.id, seats: biz.seats, bufferMin: biz.bufferMin, windowsByWeekday, staff: [] },
       bookings: bookingRows
         .filter((b) => b.businessId === biz.id)
-        .map((b) => ({ startsAtMs: b.startsAt, durationMin: b.durationMin })),
+        .map((b) => {
+          const svc = serviceRows.find((s) => s.id === b.serviceId);
+          return {
+            startsAtMs: b.startsAt,
+            durationMin: b.durationMin,
+            staffId: b.staffId,
+            bufferMin: svc?.bufferMin ?? biz.bufferMin,
+          };
+        }),
       blocked: blockedRows
         .filter((b) => b.businessId === biz.id)
         .map((b) => ({ startsAtMs: b.startsAt, endsAtMs: b.endsAt })),
     });
   }
   return out;
+}
+
+/** Average rating (1 decimal, null when no reviews) + review count for businesses. */
+async function reviewStats(
+  db: Db,
+  businessIds: number[],
+): Promise<Map<number, { ratingAvg: number | null; reviewCount: number }>> {
+  const out = new Map<number, { ratingAvg: number | null; reviewCount: number }>();
+  for (const id of businessIds) out.set(id, { ratingAvg: null, reviewCount: 0 });
+  if (businessIds.length === 0) return out;
+  const rows = await db
+    .select()
+    .from(schema.reviews)
+    .where(inArray(schema.reviews.businessId, businessIds));
+  const sums = new Map<number, { sum: number; count: number }>();
+  for (const r of rows) {
+    const s = sums.get(r.businessId) ?? { sum: 0, count: 0 };
+    s.sum += r.rating;
+    s.count += 1;
+    sums.set(r.businessId, s);
+  }
+  for (const [id, s] of sums) {
+    out.set(id, { ratingAvg: Math.round((s.sum / s.count) * 10) / 10, reviewCount: s.count });
+  }
+  return out;
+}
+
+/** Booking ids (from the given list) that already have a review. */
+async function reviewedBookingIds(db: Db, bookingIds: number[]): Promise<Set<number>> {
+  const out = new Set<number>();
+  if (bookingIds.length === 0) return out;
+  const rows = await db
+    .select()
+    .from(schema.reviews)
+    .where(inArray(schema.reviews.bookingId, bookingIds));
+  for (const r of rows) out.add(r.bookingId);
+  return out;
+}
+
+const REFERENCE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ23456789";
+
+/** Random 6-character reference code (letters A-Z, digits 2-9). */
+function generateReferenceCode(): string {
+  let code = "";
+  for (let i = 0; i < 6; i++) {
+    code += REFERENCE_ALPHABET[Math.floor(Math.random() * REFERENCE_ALPHABET.length)];
+  }
+  return code;
+}
+
+/** Validates a staff id: exists, belongs to the business and is active. */
+async function requireStaff(db: Db, businessId: number, staffId: number): Promise<StaffRow> {
+  const rows = await db.select().from(schema.staff).where(eq(schema.staff.id, staffId));
+  const row = rows[0];
+  if (!row || row.businessId !== businessId) throw new Error("Medewerker niet gevonden bij deze zaak.");
+  if (!row.active) throw new Error("Deze medewerker is niet actief.");
+  return row;
+}
+
+/** Validates staff ids for a service: every id must belong to the business. */
+async function validateServiceStaffIds(db: Db, businessId: number, staffIds: number[]): Promise<void> {
+  if (staffIds.length === 0) return;
+  const rows = await db.select().from(schema.staff).where(inArray(schema.staff.id, staffIds));
+  if (rows.length !== staffIds.length || rows.some((r) => r.businessId !== businessId)) {
+    throw new Error("Eén of meer medewerkers horen niet bij deze zaak.");
+  }
+}
+
+/** Replaces the staff links of a service (empty list = anyone). */
+async function setServiceStaff(db: Db, serviceId: number, staffIds: number[]): Promise<void> {
+  await db.delete(schema.serviceStaff).where(eq(schema.serviceStaff.serviceId, serviceId));
+  for (const staffId of staffIds) {
+    await db.insert(schema.serviceStaff).values({ serviceId, staffId });
+  }
 }
 
 async function activeServices(db: Db, businessIds: number[]): Promise<ServiceRow[]> {
@@ -159,6 +325,10 @@ const businessOut = z.object({
   email: z.string(),
   phone: z.string().nullable(),
   seats: z.number(),
+  city: z.string(),
+  postcode: z.string().nullable(),
+  cancelHours: z.number(),
+  bufferMin: z.number(),
   status: z.enum(["actief", "gepauzeerd"]),
   trialEndsAtMs: z.number(),
   createdAtMs: z.number(),
@@ -178,6 +348,10 @@ function toBusinessOut(row: BusinessRow): BusinessOut {
     email: row.email,
     phone: row.phone,
     seats: row.seats,
+    city: row.city,
+    postcode: row.postcode,
+    cancelHours: row.cancelHours,
+    bufferMin: row.bufferMin,
     status: row.status,
     trialEndsAtMs: row.trialEndsAt,
     createdAtMs: row.createdAt,
@@ -191,10 +365,12 @@ const serviceOut = z.object({
   label: z.string(),
   durationMin: z.number(),
   priceCents: z.number().nullable(),
+  bufferMin: z.number().nullable(),
+  staffIds: z.array(z.number()),
   active: z.boolean(),
 });
 
-function toServiceOut(row: ServiceRow): z.infer<typeof serviceOut> {
+function toServiceOut(row: ServiceRow, staffIds: number[] = []): z.infer<typeof serviceOut> {
   return {
     id: row.id,
     businessId: row.businessId,
@@ -202,6 +378,8 @@ function toServiceOut(row: ServiceRow): z.infer<typeof serviceOut> {
     label: row.label,
     durationMin: row.durationMin,
     priceCents: row.priceCents,
+    bufferMin: row.bufferMin,
+    staffIds,
     active: row.active,
   };
 }
@@ -220,9 +398,13 @@ const bookingOut = z.object({
   customerPhone: z.string(),
   status: z.enum(["confirmed", "cancelled"]),
   cancelledBy: z.enum(["customer", "business"]).nullable(),
+  referenceCode: z.string().nullable(),
+  staffName: z.string(),
+  hasReview: z.boolean(),
+  noShow: z.boolean(),
 });
 
-function toBookingOut(row: BookingRow): z.infer<typeof bookingOut> {
+function toBookingOut(row: BookingRow, hasReview = false): z.infer<typeof bookingOut> {
   return {
     id: row.id,
     businessId: row.businessId,
@@ -237,6 +419,43 @@ function toBookingOut(row: BookingRow): z.infer<typeof bookingOut> {
     customerPhone: row.customerPhone,
     status: row.status,
     cancelledBy: row.cancelledBy,
+    referenceCode: row.referenceCode,
+    staffName: row.staffName,
+    hasReview,
+    noShow: row.noShow,
+  };
+}
+
+const staffOut = z.object({
+  id: z.number(),
+  name: z.string(),
+  role: z.string(),
+  active: z.boolean(),
+});
+
+function toStaffOut(row: StaffRow): z.infer<typeof staffOut> {
+  return { id: row.id, name: row.name, role: row.role, active: row.active };
+}
+
+const reviewOut = z.object({
+  id: z.number(),
+  businessId: z.number(),
+  bookingId: z.number(),
+  rating: z.number(),
+  text: z.string(),
+  customerName: z.string(),
+  createdAtMs: z.number(),
+});
+
+function toReviewOut(row: ReviewRow): z.infer<typeof reviewOut> {
+  return {
+    id: row.id,
+    businessId: row.businessId,
+    bookingId: row.bookingId,
+    rating: row.rating,
+    text: row.text,
+    customerName: row.customerName,
+    createdAtMs: row.createdAt,
   };
 }
 
@@ -247,32 +466,48 @@ async function insertBooking(
   startsAtMs: number,
   customerName: string,
   customerPhone: string,
+  staff?: { id: number; name: string } | null,
 ): Promise<z.infer<typeof bookingOut>> {
-  const result = await db
-    .insert(schema.bookings)
-    .values({
-      businessId: biz.id,
-      businessName: biz.name,
-      businessAddress: biz.address,
-      category: biz.category,
-      serviceId: service.id,
-      serviceLabel: service.label,
-      startsAt: startsAtMs,
-      durationMin: service.durationMin,
-      priceCents: service.priceCents,
-      customerName,
-      customerPhone: normalizePhone(customerPhone),
-    })
-    .returning();
-  const row = result[0];
-  if (!row) throw new Error("Boeken is niet gelukt. Probeer het opnieuw.");
-  return toBookingOut(row);
+  // Unieke referentiecode; bij een conflict (zeldzaam) opnieuw proberen.
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const result = await db
+        .insert(schema.bookings)
+        .values({
+          businessId: biz.id,
+          businessName: biz.name,
+          businessAddress: biz.address,
+          category: biz.category,
+          serviceId: service.id,
+          serviceLabel: service.label,
+          startsAt: startsAtMs,
+          durationMin: service.durationMin,
+          priceCents: service.priceCents,
+          customerName,
+          customerPhone: normalizePhone(customerPhone),
+          referenceCode: generateReferenceCode(),
+          staffId: staff?.id ?? null,
+          staffName: staff?.name ?? "",
+        })
+        .returning();
+      const row = result[0];
+      if (!row) throw new Error("Boeken is niet gelukt. Probeer het opnieuw.");
+      return toBookingOut(row, false);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      if (/duplicate key|unique constraint/i.test(msg) && attempt < 4) continue;
+      throw err;
+    }
+  }
+  throw new Error("Boeken is niet gelukt. Probeer het opnieuw.");
 }
 
 interface Candidate {
   avail: BizAvailability;
   service: ServiceRow;
   slotMs: number;
+  staffId: number | null;
+  staffName: string | null;
 }
 
 /** Soonest free slot across all active businesses offering this template service. */
@@ -282,24 +517,37 @@ async function findEarliestCandidate(
   templateId: string,
   nowMs: number,
   onlyDateStr?: string,
+  staffId?: number,
 ): Promise<Candidate | null> {
-  const bizRows = await db
+  let bizRows = await db
     .select()
     .from(schema.businesses)
     .where(and(eq(schema.businesses.category, catId), eq(schema.businesses.status, "actief")));
   if (bizRows.length === 0) return null;
+  if (staffId !== undefined) {
+    // A chosen staff member only works at their own business.
+    const staffRows = await db.select().from(schema.staff).where(eq(schema.staff.id, staffId));
+    const member = staffRows[0];
+    if (!member || !member.active) throw new Error("Medewerker niet gevonden bij deze zaak.");
+    bizRows = bizRows.filter((b) => b.id === member.businessId);
+    if (bizRows.length === 0) return null;
+  }
   const services = (await activeServices(db, bizRows.map((b) => b.id))).filter(
     (s) => s.templateId === templateId,
   );
   if (services.length === 0) return null;
   const availability = await loadAvailability(db, bizRows.map((b) => b.id), nowMs);
+  const staffData = await loadStaffData(db, bizRows.map((b) => b.id));
   let best: Candidate | null = null;
   for (const service of services) {
     const avail = availability.get(service.businessId);
     if (!avail) continue;
-    const slot = firstFreeSlot(avail.data, service.durationMin, avail.bookings, avail.blocked, nowMs, onlyDateStr);
+    const linkedIds = staffData.serviceStaffIds.get(service.id) ?? [];
+    if (staffId !== undefined && linkedIds.length > 0 && !linkedIds.includes(staffId)) continue;
+    const data = bizDataForService(avail, service, staffData);
+    const slot = firstFreeSlot(data, service.durationMin, avail.bookings, avail.blocked, nowMs, onlyDateStr, staffId);
     if (slot && (!best || slot.startsAtMs < best.slotMs)) {
-      best = { avail, service, slotMs: slot.startsAtMs };
+      best = { avail, service, slotMs: slot.startsAtMs, staffId: slot.staffId, staffName: slot.staffName };
     }
   }
   return best;
@@ -426,15 +674,40 @@ const hoursInput = z
       weekday: z.number().int().min(0).max(6),
       open: z.string().regex(/^\d{2}:\d{2}$/),
       close: z.string().regex(/^\d{2}:\d{2}$/),
+      breakStart: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+      breakEnd: z.string().regex(/^\d{2}:\d{2}$/).optional(),
     }),
   )
   .max(28);
+
+/** A break is valid only when both times are given and strictly inside the window. */
+function validateBreaks(hours: { open: string; close: string; breakStart?: string; breakEnd?: string }[]): void {
+  for (const h of hours) {
+    const hasStart = h.breakStart !== undefined;
+    const hasEnd = h.breakEnd !== undefined;
+    if (hasStart !== hasEnd) {
+      throw new Error("Een pauze heeft zowel een begin- als een einduur nodig.");
+    }
+    const bsStr = h.breakStart;
+    const beStr = h.breakEnd;
+    if (bsStr !== undefined && beStr !== undefined) {
+      const open = parseHm(h.open);
+      const close = parseHm(h.close);
+      const bs = parseHm(bsStr);
+      const be = parseHm(beStr);
+      if (!(open < bs && bs < be && be < close)) {
+        throw new Error("De pauze moet strikt binnen de openingstijden liggen.");
+      }
+    }
+  }
+}
 
 const serviceInput = z.object({
   templateId: z.string().max(40).nullable().optional(),
   label: z.string().trim().min(1).max(80),
   durationMin: z.number().int().min(10).max(480),
   priceCents: z.number().int().min(0).max(100000).nullable().optional(),
+  bufferMin: z.number().int().min(0).max(60).nullable().optional(),
 });
 
 const authFields = {
@@ -452,7 +725,11 @@ async function getCatalog(db: Db, rawArgs: unknown) {
     .select()
     .from(schema.businesses)
     .where(eq(schema.businesses.status, "actief"));
+  const cities = [...new Set(rows.map((b) => b.city.trim()).filter((c) => c !== ""))].sort((a, b) =>
+    a.localeCompare(b, "nl"),
+  );
   return {
+    cities,
     categories: CATEGORIES.map((c) => ({
       id: c.id,
       label: c.label,
@@ -482,6 +759,8 @@ async function findEarliest(db: Db, rawArgs: unknown) {
           durationMin: best.service.durationMin,
           priceCents: best.service.priceCents,
           startsAtMs: best.slotMs,
+          staffId: best.staffId,
+          staffName: best.staffName,
         }
       : null,
   };
@@ -490,6 +769,10 @@ async function findEarliest(db: Db, rawArgs: unknown) {
 const listBusinessesRequest = z.object({
   category: categoryId,
   templateId: z.string().min(1).max(40).optional(),
+  city: z.string().trim().min(1).max(80).optional(),
+  maxPriceCents: z.number().int().min(0).optional(),
+  minRating: z.number().min(0).max(5).optional(),
+  onlyFirstFree: z.boolean().optional(),
 });
 
 async function listBusinesses(db: Db, rawArgs: unknown) {
@@ -501,6 +784,8 @@ async function listBusinesses(db: Db, rawArgs: unknown) {
     .where(and(eq(schema.businesses.category, args.category), eq(schema.businesses.status, "actief")));
   const services = await activeServices(db, bizRows.map((b) => b.id));
   const availability = await loadAvailability(db, bizRows.map((b) => b.id), nowMs);
+  const staffData = await loadStaffData(db, bizRows.map((b) => b.id));
+  const stats = await reviewStats(db, bizRows.map((b) => b.id));
   const out = bizRows.map((biz) => {
     const own = services.filter((s) => s.businessId === biz.id);
     const relevant = args.templateId ? own.filter((s) => s.templateId === args.templateId) : own;
@@ -508,28 +793,94 @@ async function listBusinesses(db: Db, rawArgs: unknown) {
     let nextSlotMs: number | null = null;
     if (avail) {
       for (const svc of relevant) {
-        const slot = firstFreeSlot(avail.data, svc.durationMin, avail.bookings, avail.blocked, nowMs);
+        const data = bizDataForService(avail, svc, staffData);
+        const slot = firstFreeSlot(data, svc.durationMin, avail.bookings, avail.blocked, nowMs);
         if (slot && (nextSlotMs === null || slot.startsAtMs < nextSlotMs)) nextSlotMs = slot.startsAtMs;
       }
     }
+    const stat = stats.get(biz.id) ?? { ratingAvg: null, reviewCount: 0 };
     return {
       id: biz.id,
       name: biz.name,
       address: biz.address,
       blurb: biz.blurb,
       seats: biz.seats,
+      city: biz.city,
+      postcode: biz.postcode,
+      ratingAvg: stat.ratingAvg,
+      reviewCount: stat.reviewCount,
       nextSlotMs,
-      services: own.map(toServiceOut),
+      services: own.map((s) => toServiceOut(s, staffIdsForService(s.id, staffData))),
     };
   });
-  out.sort((a, b) => (a.nextSlotMs ?? Number.MAX_SAFE_INTEGER) - (b.nextSlotMs ?? Number.MAX_SAFE_INTEGER));
-  return { businesses: out };
+  const filtered = out.filter((b) => {
+    if (args.city !== undefined && b.city !== args.city) return false;
+    if (args.maxPriceCents !== undefined) {
+      const priced = b.services.filter((s) => s.priceCents !== null);
+      if (!priced.some((s) => (s.priceCents ?? Number.MAX_SAFE_INTEGER) <= args.maxPriceCents!)) return false;
+    }
+    if (args.minRating !== undefined && (b.ratingAvg === null || b.ratingAvg < args.minRating)) return false;
+    if (args.onlyFirstFree && b.nextSlotMs === null) return false;
+    return true;
+  });
+  filtered.sort(
+    (a, b) => (a.nextSlotMs ?? Number.MAX_SAFE_INTEGER) - (b.nextSlotMs ?? Number.MAX_SAFE_INTEGER),
+  );
+  return { businesses: filtered };
+}
+
+const getBusinessRequest = z.object({ businessId: z.number().int().positive() });
+
+async function getBusiness(db: Db, rawArgs: unknown) {
+  const args = getBusinessRequest.parse(rawArgs);
+  const biz = await requireBusiness(db, args.businessId);
+  const svcRows = await db
+    .select()
+    .from(schema.services)
+    .where(and(eq(schema.services.businessId, biz.id), eq(schema.services.active, true)));
+  const staffData = await loadStaffData(db, [biz.id]);
+  const hourRows = await db
+    .select()
+    .from(schema.openingHours)
+    .where(eq(schema.openingHours.businessId, biz.id))
+    .orderBy(asc(schema.openingHours.weekday), asc(schema.openingHours.openMin));
+  const reviewRows = await db
+    .select()
+    .from(schema.reviews)
+    .where(eq(schema.reviews.businessId, biz.id))
+    .orderBy(desc(schema.reviews.createdAt))
+    .limit(20);
+  const stats = await reviewStats(db, [biz.id]);
+  const stat = stats.get(biz.id) ?? { ratingAvg: null, reviewCount: 0 };
+  const staff = (staffData.staffByBusiness.get(biz.id) ?? [])
+    .filter((s) => s.active)
+    .map(toStaffOut);
+  return {
+    business: { ...toBusinessOut(biz), ratingAvg: stat.ratingAvg, reviewCount: stat.reviewCount },
+    services: svcRows.map((s) => toServiceOut(s, staffIdsForService(s.id, staffData))),
+    staff,
+    hours: hourRows.map((h) => ({
+      weekday: h.weekday,
+      open: hmOf(h.openMin),
+      close: hmOf(h.closeMin),
+      breakStart: h.breakStartMin !== null ? hmOf(h.breakStartMin) : null,
+      breakEnd: h.breakEndMin !== null ? hmOf(h.breakEndMin) : null,
+    })),
+    reviews: reviewRows.map((r) => ({
+      id: r.id,
+      rating: r.rating,
+      text: r.text,
+      customerName: r.customerName,
+      createdAtMs: r.createdAt,
+    })),
+  };
 }
 
 const getSlotsRequest = z.object({
   businessId: z.number().int().positive(),
   serviceId: z.number().int().positive(),
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  staffId: z.number().int().positive().optional(),
 });
 
 async function getSlots(db: Db, rawArgs: unknown) {
@@ -547,8 +898,24 @@ async function getSlots(db: Db, rawArgs: unknown) {
   const availability = await loadAvailability(db, [biz.id], nowMs);
   const avail = availability.get(biz.id);
   if (!avail) throw new Error("Zaak niet gevonden.");
+  const staffData = await loadStaffData(db, [biz.id]);
+  if (args.staffId !== undefined) {
+    await requireStaff(db, biz.id, args.staffId);
+    const linkedIds = staffData.serviceStaffIds.get(svc.id) ?? [];
+    if (linkedIds.length > 0 && !linkedIds.includes(args.staffId)) {
+      throw new Error("Deze medewerker voert deze dienst niet uit.");
+    }
+  }
+  const data = bizDataForService(avail, svc, staffData);
+  const slots = slotsFor(data, svc.durationMin, args.date, avail.bookings, avail.blocked, nowMs, args.staffId);
   return {
-    slots: slotsFor(avail.data, svc.durationMin, args.date, avail.bookings, avail.blocked, nowMs),
+    slots: slots.map((s) => ({
+      startsAtMs: s.startsAtMs,
+      totalSeats: s.totalSeats,
+      freeSeats: s.freeSeats,
+      staffId: s.staffId,
+      staffName: s.staffName,
+    })),
   };
 }
 
@@ -557,6 +924,7 @@ const bookEarliestRequest = z.object({
   templateId: z.string().min(1).max(40),
   name: z.string().trim().min(1).max(80),
   phone: z.string().trim().min(6).max(24),
+  staffId: z.number().int().positive().optional(),
 });
 
 async function bookEarliest(db: Db, rawArgs: unknown) {
@@ -564,11 +932,13 @@ async function bookEarliest(db: Db, rawArgs: unknown) {
   if (!getTemplate(args.category, args.templateId)) {
     throw new Error("Onbekende behandeling. Kies opnieuw wat je wil boeken.");
   }
-  const best = await findEarliestCandidate(db, args.category, args.templateId, Date.now());
+  const best = await findEarliestCandidate(db, args.category, args.templateId, Date.now(), undefined, args.staffId);
   if (!best) {
     throw new Error("Er is de komende twee weken nergens een vrije plek. Probeer later opnieuw.");
   }
-  const booking = await insertBooking(db, best.avail.biz, best.service, best.slotMs, args.name, args.phone);
+  const staff =
+    best.staffId !== null ? { id: best.staffId, name: best.staffName ?? "" } : null;
+  const booking = await insertBooking(db, best.avail.biz, best.service, best.slotMs, args.name, args.phone, staff);
   return { booking };
 }
 
@@ -578,6 +948,7 @@ const bookSlotRequest = z.object({
   startsAtMs: z.number().int().positive(),
   name: z.string().trim().min(1).max(80),
   phone: z.string().trim().min(6).max(24),
+  staffId: z.number().int().positive().optional(),
 });
 
 async function bookSlot(db: Db, rawArgs: unknown) {
@@ -591,13 +962,27 @@ async function bookSlot(db: Db, rawArgs: unknown) {
   const availability = await loadAvailability(db, [biz.id], nowMs);
   const avail = availability.get(biz.id);
   if (!avail) throw new Error("Zaak niet gevonden.");
+  const staffData = await loadStaffData(db, [biz.id]);
+  let chosenStaff: { id: number; name: string } | null = null;
+  if (args.staffId !== undefined) {
+    const member = await requireStaff(db, biz.id, args.staffId);
+    const linkedIds = staffData.serviceStaffIds.get(svc.id) ?? [];
+    if (linkedIds.length > 0 && !linkedIds.includes(args.staffId)) {
+      throw new Error("Deze medewerker voert deze dienst niet uit.");
+    }
+    chosenStaff = { id: member.id, name: member.name };
+  }
+  const data = bizDataForService(avail, svc, staffData);
   const dateStr = dateStrOf(brusselsDateOf(args.startsAtMs));
-  const slot = slotsFor(avail.data, svc.durationMin, dateStr, avail.bookings, avail.blocked, nowMs).find(
+  const slot = slotsFor(data, svc.durationMin, dateStr, avail.bookings, avail.blocked, nowMs, args.staffId).find(
     (s) => s.startsAtMs === args.startsAtMs,
   );
   if (!slot) throw new Error("Dat tijdstip bestaat niet (meer). Kies een ander moment.");
   if (slot.freeSeats <= 0) throw new Error("Dat tijdstip is net volzet. Kies een ander moment.");
-  const booking = await insertBooking(db, biz, svc, args.startsAtMs, args.name, args.phone);
+  if (!chosenStaff) {
+    if (slot.staffId !== null) chosenStaff = { id: slot.staffId, name: slot.staffName ?? "" };
+  }
+  const booking = await insertBooking(db, biz, svc, args.startsAtMs, args.name, args.phone, chosenStaff);
   return { booking };
 }
 
@@ -610,7 +995,25 @@ async function myBookings(db: Db, rawArgs: unknown) {
     .from(schema.bookings)
     .where(eq(schema.bookings.customerPhone, normalizePhone(args.phone)))
     .orderBy(asc(schema.bookings.startsAt));
-  return { bookings: rows.map(toBookingOut) };
+  const reviewed = await reviewedBookingIds(
+    db,
+    rows.map((r) => r.id),
+  );
+  return { bookings: rows.map((r) => toBookingOut(r, reviewed.has(r.id))) };
+}
+
+const getBookingByRefRequest = z.object({ referenceCode: z.string().trim().min(1).max(20) });
+
+async function getBookingByRef(db: Db, rawArgs: unknown) {
+  const args = getBookingByRefRequest.parse(rawArgs);
+  const rows = await db
+    .select()
+    .from(schema.bookings)
+    .where(eq(schema.bookings.referenceCode, args.referenceCode.toUpperCase()));
+  const row = rows[0];
+  if (!row) throw new Error("Boeking niet gevonden met deze referentiecode.");
+  const reviewed = await reviewedBookingIds(db, [row.id]);
+  return { booking: toBookingOut(row, reviewed.has(row.id)) };
 }
 
 const cancelMyBookingRequest = z.object({ id: z.number().int().positive(), phone: z.string().trim().min(6).max(24) });
@@ -623,11 +1026,78 @@ async function cancelMyBooking(db: Db, rawArgs: unknown): Promise<z.infer<typeof
     throw new Error("Boeking niet gevonden voor dit telefoonnummer.");
   }
   if (row.status === "cancelled") throw new Error("Deze boeking was al geannuleerd.");
+  const biz = await requireBusiness(db, row.businessId);
+  if (Date.now() > row.startsAt - biz.cancelHours * 3600_000) {
+    throw new Error(
+      `Gratis annuleren kan tot ${biz.cancelHours} uur vooraf. Neem contact op met de zaak.`,
+    );
+  }
   await db
     .update(schema.bookings)
     .set({ status: "cancelled", cancelledBy: "customer" })
     .where(eq(schema.bookings.id, args.id));
   return { ok: true as const };
+}
+
+const addReviewRequest = z.object({
+  referenceCode: z.string().trim().min(1).max(20),
+  rating: z.number().int().min(1).max(5),
+  text: z.string().trim().max(500).optional(),
+});
+
+async function addReview(db: Db, rawArgs: unknown) {
+  const args = addReviewRequest.parse(rawArgs);
+  const rows = await db
+    .select()
+    .from(schema.bookings)
+    .where(eq(schema.bookings.referenceCode, args.referenceCode.toUpperCase()));
+  const row = rows[0];
+  if (!row) throw new Error("Boeking niet gevonden met deze referentiecode.");
+  if (row.status !== "confirmed") throw new Error("Alleen een bevestigde boeking kan beoordeeld worden.");
+  if (row.startsAt + row.durationMin * 60_000 > Date.now()) {
+    throw new Error("Je kan pas een beoordeling achterlaten nadat de afspraak heeft plaatsgevonden.");
+  }
+  const existing = await db.select().from(schema.reviews).where(eq(schema.reviews.bookingId, row.id));
+  if (existing.length > 0) throw new Error("Je hebt deze boeking al beoordeeld.");
+  const inserted = await db
+    .insert(schema.reviews)
+    .values({
+      businessId: row.businessId,
+      bookingId: row.id,
+      rating: args.rating,
+      text: args.text ?? "",
+      customerName: row.customerName,
+    })
+    .returning();
+  const review = inserted[0];
+  if (!review) throw new Error("Beoordeling opslaan is niet gelukt. Probeer het opnieuw.");
+  return { review: toReviewOut(review) };
+}
+
+const listReviewsRequest = z.object({ businessId: z.number().int().positive() });
+
+async function listReviews(db: Db, rawArgs: unknown) {
+  const args = listReviewsRequest.parse(rawArgs);
+  await requireBusiness(db, args.businessId);
+  const reviewRows = await db
+    .select()
+    .from(schema.reviews)
+    .where(eq(schema.reviews.businessId, args.businessId))
+    .orderBy(desc(schema.reviews.createdAt))
+    .limit(50);
+  const stats = await reviewStats(db, [args.businessId]);
+  const stat = stats.get(args.businessId) ?? { ratingAvg: null, reviewCount: 0 };
+  return {
+    reviews: reviewRows.map((r) => ({
+      id: r.id,
+      rating: r.rating,
+      text: r.text,
+      customerName: r.customerName,
+      createdAtMs: r.createdAt,
+    })),
+    ratingAvg: stat.ratingAvg,
+    reviewCount: stat.reviewCount,
+  };
 }
 
 const aiChatRequest = z.object({
@@ -714,7 +1184,7 @@ async function aiChat(db: Db, rawArgs: unknown) {
         noAvailability = true;
         const whenText =
           state.timing === "today" ? "vandaag" : state.timing === "tomorrow" ? "morgen" : "de komende twee weken";
-        assistantMessage = `Er is ${whenText} helaas nergens een vrije plek voor ${template.label.toLowerCase()} in Lokeren. Wil je een ander moment proberen?`;
+        assistantMessage = `Er is ${whenText} helaas nergens een vrije plek voor ${template.label.toLowerCase()} in je buurt. Wil je een ander moment proberen?`;
         state = { ...state, timing: null };
       }
     }
@@ -741,6 +1211,10 @@ const registerBusinessRequest = z.object({
   email: z.string().trim().email().max(120),
   phone: z.string().trim().max(24).optional(),
   seats: z.number().int().min(1).max(50),
+  city: z.string().trim().min(2).max(80),
+  postcode: z.string().trim().max(10).optional(),
+  cancelHours: z.number().int().min(0).max(168).optional(),
+  bufferMin: z.number().int().min(0).max(60).optional(),
   accessCode: z.string().min(4).max(64),
   services: z.array(serviceInput).min(1).max(30),
   hours: hoursInput.min(1),
@@ -758,6 +1232,7 @@ async function registerBusiness(db: Db, rawArgs: unknown) {
       throw new Error("Het sluitingsuur moet na het openingsuur liggen.");
     }
   }
+  validateBreaks(args.hours);
   const nowMs = Date.now();
   let slug = slugify(args.name);
   const clash = await db.select().from(schema.businesses).where(eq(schema.businesses.slug, slug));
@@ -774,6 +1249,10 @@ async function registerBusiness(db: Db, rawArgs: unknown) {
       email,
       phone: args.phone ?? null,
       seats: args.seats,
+      city: args.city,
+      postcode: args.postcode ?? null,
+      cancelHours: args.cancelHours ?? 24,
+      bufferMin: args.bufferMin ?? 0,
       accessCodeHash: hashAccessCode(slug, args.accessCode),
       trialEndsAt: nowMs + 30 * 24 * 3600_000,
     })
@@ -787,6 +1266,7 @@ async function registerBusiness(db: Db, rawArgs: unknown) {
       label: s.label,
       durationMin: s.durationMin,
       priceCents: s.priceCents ?? null,
+      bufferMin: s.bufferMin ?? null,
     });
   }
   for (const h of args.hours) {
@@ -795,6 +1275,8 @@ async function registerBusiness(db: Db, rawArgs: unknown) {
       weekday: h.weekday,
       openMin: parseHm(h.open),
       closeMin: parseHm(h.close),
+      breakStartMin: h.breakStart !== undefined ? parseHm(h.breakStart) : null,
+      breakEndMin: h.breakEnd !== undefined ? parseHm(h.breakEnd) : null,
     });
   }
   return { business: toBusinessOut(biz) };
@@ -839,17 +1321,45 @@ async function getBusinessDashboard(db: Db, rawArgs: unknown) {
     .from(schema.bookings)
     .where(eq(schema.bookings.businessId, biz.id))
     .orderBy(asc(schema.bookings.startsAt));
+  const staffData = await loadStaffData(db, [biz.id]);
+  const staffIds = (staffData.staffByBusiness.get(biz.id) ?? []).map((s) => s.id);
+  const staffBlockRows =
+    staffIds.length > 0
+      ? await db
+          .select()
+          .from(schema.staffBlocks)
+          .where(inArray(schema.staffBlocks.staffId, staffIds))
+          .orderBy(asc(schema.staffBlocks.startsAt))
+      : [];
+  const reviewed = await reviewedBookingIds(
+    db,
+    bookingRows.map((b) => b.id),
+  );
   return {
     business: toBusinessOut(biz),
-    services: svcRows.map(toServiceOut),
-    hours: hourRows.map((h) => ({ weekday: h.weekday, open: hmOf(h.openMin), close: hmOf(h.closeMin) })),
+    services: svcRows.map((s) => toServiceOut(s, staffIdsForService(s.id, staffData))),
+    hours: hourRows.map((h) => ({
+      weekday: h.weekday,
+      open: hmOf(h.openMin),
+      close: hmOf(h.closeMin),
+      breakStart: h.breakStartMin !== null ? hmOf(h.breakStartMin) : null,
+      breakEnd: h.breakEndMin !== null ? hmOf(h.breakEndMin) : null,
+    })),
     blocked: blockedRows.map((b) => ({
       id: b.id,
       startsAtMs: b.startsAt,
       endsAtMs: b.endsAt,
       reason: b.reason,
     })),
-    bookings: bookingRows.map(toBookingOut),
+    bookings: bookingRows.map((b) => toBookingOut(b, reviewed.has(b.id))),
+    staff: (staffData.staffByBusiness.get(biz.id) ?? []).map(toStaffOut),
+    staffBlocks: staffBlockRows.map((b) => ({
+      id: b.id,
+      staffId: b.staffId,
+      startsAtMs: b.startsAt,
+      endsAtMs: b.endsAt,
+      reason: b.reason,
+    })),
   };
 }
 
@@ -860,6 +1370,10 @@ const updateBusinessProfileRequest = z.object({
   blurb: z.string().trim().max(200).optional(),
   phone: z.string().trim().max(24).nullable().optional(),
   seats: z.number().int().min(1).max(50).optional(),
+  city: z.string().trim().min(2).max(80).optional(),
+  postcode: z.string().trim().max(10).nullable().optional(),
+  cancelHours: z.number().int().min(0).max(168).optional(),
+  bufferMin: z.number().int().min(0).max(60).optional(),
   status: z.enum(["actief", "gepauzeerd"]).optional(),
 });
 
@@ -872,6 +1386,10 @@ async function updateBusinessProfile(db: Db, rawArgs: unknown) {
   if (args.blurb !== undefined) patch.blurb = args.blurb;
   if (args.phone !== undefined) patch.phone = args.phone;
   if (args.seats !== undefined) patch.seats = args.seats;
+  if (args.city !== undefined) patch.city = args.city;
+  if (args.postcode !== undefined) patch.postcode = args.postcode;
+  if (args.cancelHours !== undefined) patch.cancelHours = args.cancelHours;
+  if (args.bufferMin !== undefined) patch.bufferMin = args.bufferMin;
   if (args.status !== undefined) patch.status = args.status;
   if (Object.keys(patch).length === 0) return { business: toBusinessOut(biz) };
   const updated = await db
@@ -893,6 +1411,7 @@ async function updateOpeningHours(db: Db, rawArgs: unknown): Promise<z.infer<typ
       throw new Error("Het sluitingsuur moet na het openingsuur liggen.");
     }
   }
+  validateBreaks(args.hours);
   await db.delete(schema.openingHours).where(eq(schema.openingHours.businessId, biz.id));
   for (const h of args.hours) {
     await db.insert(schema.openingHours).values({
@@ -900,16 +1419,24 @@ async function updateOpeningHours(db: Db, rawArgs: unknown): Promise<z.infer<typ
       weekday: h.weekday,
       openMin: parseHm(h.open),
       closeMin: parseHm(h.close),
+      breakStartMin: h.breakStart !== undefined ? parseHm(h.breakStart) : null,
+      breakEndMin: h.breakEnd !== undefined ? parseHm(h.breakEnd) : null,
     });
   }
   return { ok: true as const };
 }
 
-const addServiceRequest = z.object({ ...authFields, service: serviceInput });
+const addServiceRequest = z.object({
+  ...authFields,
+  service: serviceInput,
+  staffIds: z.array(z.number().int().positive()).max(50).optional(),
+});
 
 async function addService(db: Db, rawArgs: unknown) {
   const args = addServiceRequest.parse(rawArgs);
   const biz = await authBusiness(db, args.businessId, args.accessCode);
+  const staffIds = args.staffIds ?? [];
+  await validateServiceStaffIds(db, biz.id, staffIds);
   const inserted = await db
     .insert(schema.services)
     .values({
@@ -918,11 +1445,13 @@ async function addService(db: Db, rawArgs: unknown) {
       label: args.service.label,
       durationMin: args.service.durationMin,
       priceCents: args.service.priceCents ?? null,
+      bufferMin: args.service.bufferMin ?? null,
     })
     .returning();
   const row = inserted[0];
   if (!row) throw new Error("Dienst toevoegen is niet gelukt.");
-  return { service: toServiceOut(row) };
+  if (staffIds.length > 0) await setServiceStaff(db, row.id, staffIds);
+  return { service: toServiceOut(row, staffIds) };
 }
 
 const updateServiceRequest = z.object({
@@ -931,6 +1460,8 @@ const updateServiceRequest = z.object({
   label: z.string().trim().min(1).max(80).optional(),
   durationMin: z.number().int().min(10).max(480).optional(),
   priceCents: z.number().int().min(0).max(100000).nullable().optional(),
+  bufferMin: z.number().int().min(0).max(60).nullable().optional(),
+  staffIds: z.array(z.number().int().positive()).max(50).optional(),
   active: z.boolean().optional(),
 });
 
@@ -944,13 +1475,24 @@ async function updateService(db: Db, rawArgs: unknown) {
   if (args.label !== undefined) patch.label = args.label;
   if (args.durationMin !== undefined) patch.durationMin = args.durationMin;
   if (args.priceCents !== undefined) patch.priceCents = args.priceCents;
+  if (args.bufferMin !== undefined) patch.bufferMin = args.bufferMin;
   if (args.active !== undefined) patch.active = args.active;
   if (Object.keys(patch).length > 0) {
     await db.update(schema.services).set(patch).where(eq(schema.services.id, svc.id));
   }
+  let staffIds: number[] | undefined;
+  if (args.staffIds !== undefined) {
+    await validateServiceStaffIds(db, biz.id, args.staffIds);
+    await setServiceStaff(db, svc.id, args.staffIds);
+    staffIds = args.staffIds;
+  }
   const updated = await db.select().from(schema.services).where(eq(schema.services.id, svc.id));
   const row = updated[0] ?? svc;
-  return { service: toServiceOut(row) };
+  if (staffIds === undefined) {
+    const staffData = await loadStaffData(db, [biz.id]);
+    staffIds = staffIdsForService(row.id, staffData);
+  }
+  return { service: toServiceOut(row, staffIds) };
 }
 
 const deleteServiceRequest = z.object({ ...authFields, serviceId: z.number().int().positive() });
@@ -961,6 +1503,7 @@ async function deleteService(db: Db, rawArgs: unknown): Promise<z.infer<typeof o
   const rows = await db.select().from(schema.services).where(eq(schema.services.id, args.serviceId));
   const svc = rows[0];
   if (!svc || svc.businessId !== biz.id) throw new Error("Dienst niet gevonden bij deze zaak.");
+  await db.delete(schema.serviceStaff).where(eq(schema.serviceStaff.serviceId, svc.id));
   await db.delete(schema.services).where(eq(schema.services.id, svc.id));
   return { ok: true as const };
 }
@@ -1000,6 +1543,294 @@ async function removeBlockedPeriod(db: Db, rawArgs: unknown): Promise<z.infer<ty
   return { ok: true as const };
 }
 
+// --- Medewerkers, klanten en statistieken -------------------------------------
+
+const addStaffRequest = z.object({
+  ...authFields,
+  name: z.string().trim().min(2).max(80),
+  role: z.string().trim().max(80).optional(),
+});
+
+async function addStaff(db: Db, rawArgs: unknown) {
+  const args = addStaffRequest.parse(rawArgs);
+  const biz = await authBusiness(db, args.businessId, args.accessCode);
+  const inserted = await db
+    .insert(schema.staff)
+    .values({ businessId: biz.id, name: args.name, role: args.role ?? "" })
+    .returning();
+  const row = inserted[0];
+  if (!row) throw new Error("Medewerker toevoegen is niet gelukt.");
+  return { staff: toStaffOut(row) };
+}
+
+const updateStaffRequest = z.object({
+  ...authFields,
+  staffId: z.number().int().positive(),
+  name: z.string().trim().min(2).max(80).optional(),
+  role: z.string().trim().max(80).optional(),
+  active: z.boolean().optional(),
+});
+
+async function updateStaff(db: Db, rawArgs: unknown) {
+  const args = updateStaffRequest.parse(rawArgs);
+  const biz = await authBusiness(db, args.businessId, args.accessCode);
+  const rows = await db.select().from(schema.staff).where(eq(schema.staff.id, args.staffId));
+  const member = rows[0];
+  if (!member || member.businessId !== biz.id) throw new Error("Medewerker niet gevonden bij deze zaak.");
+  const patch: Partial<typeof schema.staff.$inferInsert> = {};
+  if (args.name !== undefined) patch.name = args.name;
+  if (args.role !== undefined) patch.role = args.role;
+  if (args.active !== undefined) patch.active = args.active;
+  if (Object.keys(patch).length > 0) {
+    await db.update(schema.staff).set(patch).where(eq(schema.staff.id, member.id));
+  }
+  const updated = await db.select().from(schema.staff).where(eq(schema.staff.id, member.id));
+  const row = updated[0] ?? member;
+  return { staff: toStaffOut(row) };
+}
+
+const deleteStaffRequest = z.object({ ...authFields, staffId: z.number().int().positive() });
+
+async function deleteStaff(db: Db, rawArgs: unknown): Promise<z.infer<typeof okResponse>> {
+  const args = deleteStaffRequest.parse(rawArgs);
+  const biz = await authBusiness(db, args.businessId, args.accessCode);
+  const rows = await db.select().from(schema.staff).where(eq(schema.staff.id, args.staffId));
+  const member = rows[0];
+  if (!member || member.businessId !== biz.id) throw new Error("Medewerker niet gevonden bij deze zaak.");
+  const future = await db
+    .select()
+    .from(schema.bookings)
+    .where(
+      and(
+        eq(schema.bookings.staffId, member.id),
+        eq(schema.bookings.status, "confirmed"),
+        gte(schema.bookings.startsAt, Date.now()),
+      ),
+    )
+    .limit(1);
+  if (future.length > 0) {
+    throw new Error("Deze medewerker heeft nog toekomstige boekingen en kan niet verwijderd worden.");
+  }
+  await db.delete(schema.serviceStaff).where(eq(schema.serviceStaff.staffId, member.id));
+  await db.delete(schema.staffBlocks).where(eq(schema.staffBlocks.staffId, member.id));
+  await db.delete(schema.staff).where(eq(schema.staff.id, member.id));
+  return { ok: true as const };
+}
+
+const addStaffBlockRequest = z.object({
+  ...authFields,
+  staffId: z.number().int().positive(),
+  startsAtMs: z.number().int().positive(),
+  endsAtMs: z.number().int().positive(),
+  reason: z.string().trim().max(120).optional(),
+});
+
+async function addStaffBlock(db: Db, rawArgs: unknown) {
+  const args = addStaffBlockRequest.parse(rawArgs);
+  const biz = await authBusiness(db, args.businessId, args.accessCode);
+  const rows = await db.select().from(schema.staff).where(eq(schema.staff.id, args.staffId));
+  const member = rows[0];
+  if (!member || member.businessId !== biz.id) throw new Error("Medewerker niet gevonden bij deze zaak.");
+  if (args.endsAtMs <= args.startsAtMs) throw new Error("Het einde moet na het begin liggen.");
+  const inserted = await db
+    .insert(schema.staffBlocks)
+    .values({
+      staffId: member.id,
+      startsAt: args.startsAtMs,
+      endsAt: args.endsAtMs,
+      reason: args.reason ?? "",
+    })
+    .returning();
+  const block = inserted[0];
+  if (!block) throw new Error("Blokkade toevoegen is niet gelukt.");
+  return {
+    block: {
+      id: block.id,
+      staffId: block.staffId,
+      startsAtMs: block.startsAt,
+      endsAtMs: block.endsAt,
+      reason: block.reason,
+    },
+  };
+}
+
+const removeStaffBlockRequest = z.object({ ...authFields, staffBlockId: z.number().int().positive() });
+
+async function removeStaffBlock(db: Db, rawArgs: unknown): Promise<z.infer<typeof okResponse>> {
+  const args = removeStaffBlockRequest.parse(rawArgs);
+  const biz = await authBusiness(db, args.businessId, args.accessCode);
+  const rows = await db.select().from(schema.staffBlocks).where(eq(schema.staffBlocks.id, args.staffBlockId));
+  const block = rows[0];
+  if (!block) throw new Error("Blokkade niet gevonden.");
+  const memberRows = await db.select().from(schema.staff).where(eq(schema.staff.id, block.staffId));
+  const member = memberRows[0];
+  if (!member || member.businessId !== biz.id) throw new Error("Blokkade niet gevonden.");
+  await db.delete(schema.staffBlocks).where(eq(schema.staffBlocks.id, block.id));
+  return { ok: true as const };
+}
+
+const getCustomersRequest = z.object({ ...authFields });
+
+async function getCustomers(db: Db, rawArgs: unknown) {
+  const args = getCustomersRequest.parse(rawArgs);
+  const biz = await authBusiness(db, args.businessId, args.accessCode);
+  const bookingRows = await db
+    .select()
+    .from(schema.bookings)
+    .where(eq(schema.bookings.businessId, biz.id))
+    .orderBy(asc(schema.bookings.startsAt));
+  const knownRows = await db.select().from(schema.customers).where(eq(schema.customers.businessId, biz.id));
+  const known = new Map(knownRows.map((c) => [c.phone, c]));
+  const grouped = new Map<
+    string,
+    { bookingCount: number; lastBookingMs: number; noShowCount: number; lastName: string }
+  >();
+  for (const b of bookingRows) {
+    const phone = normalizePhone(b.customerPhone);
+    const g = grouped.get(phone) ?? { bookingCount: 0, lastBookingMs: 0, noShowCount: 0, lastName: "" };
+    g.bookingCount += 1;
+    g.lastBookingMs = Math.max(g.lastBookingMs, b.startsAt);
+    if (b.noShow) g.noShowCount += 1;
+    g.lastName = b.customerName;
+    grouped.set(phone, g);
+  }
+  const customers = [...grouped.entries()]
+    .map(([phone, g]) => {
+      const c = known.get(phone);
+      return {
+        phone,
+        name: c && c.name !== "" ? c.name : g.lastName,
+        notes: c?.notes ?? "",
+        bookingCount: g.bookingCount,
+        lastBookingMs: g.lastBookingMs,
+        noShowCount: g.noShowCount,
+      };
+    })
+    .sort((a, b) => b.lastBookingMs - a.lastBookingMs);
+  return { customers };
+}
+
+const updateCustomerNoteRequest = z.object({
+  ...authFields,
+  phone: z.string().trim().min(6).max(24),
+  notes: z.string().trim().max(1000),
+  name: z.string().trim().max(80).optional(),
+});
+
+async function updateCustomerNote(db: Db, rawArgs: unknown): Promise<z.infer<typeof okResponse>> {
+  const args = updateCustomerNoteRequest.parse(rawArgs);
+  const biz = await authBusiness(db, args.businessId, args.accessCode);
+  const phone = normalizePhone(args.phone);
+  const existing = await db
+    .select()
+    .from(schema.customers)
+    .where(and(eq(schema.customers.businessId, biz.id), eq(schema.customers.phone, phone)));
+  if (existing.length > 0) {
+    const patch: Partial<typeof schema.customers.$inferInsert> = { notes: args.notes };
+    if (args.name !== undefined) patch.name = args.name;
+    await db.update(schema.customers).set(patch).where(eq(schema.customers.id, existing[0]!.id));
+  } else {
+    await db.insert(schema.customers).values({
+      businessId: biz.id,
+      phone,
+      name: args.name ?? "",
+      notes: args.notes,
+    });
+  }
+  return { ok: true as const };
+}
+
+const markNoShowRequest = z.object({
+  ...authFields,
+  bookingId: z.number().int().positive(),
+  noShow: z.boolean(),
+});
+
+async function markNoShow(db: Db, rawArgs: unknown): Promise<z.infer<typeof okResponse>> {
+  const args = markNoShowRequest.parse(rawArgs);
+  const biz = await authBusiness(db, args.businessId, args.accessCode);
+  const rows = await db.select().from(schema.bookings).where(eq(schema.bookings.id, args.bookingId));
+  const row = rows[0];
+  if (!row || row.businessId !== biz.id) throw new Error("Boeking niet gevonden in jouw agenda.");
+  await db.update(schema.bookings).set({ noShow: args.noShow }).where(eq(schema.bookings.id, row.id));
+  return { ok: true as const };
+}
+
+const getStatsRequest = z.object({
+  ...authFields,
+  period: z.enum(["week", "month"]).optional(),
+});
+
+async function getStats(db: Db, rawArgs: unknown) {
+  const args = getStatsRequest.parse(rawArgs);
+  const biz = await authBusiness(db, args.businessId, args.accessCode);
+  const days = args.period === "week" ? 7 : 30;
+  const nowMs = Date.now();
+  const todayStr = dateStrOf(brusselsDateOf(nowMs));
+  const startStr = addDays(todayStr, -(days - 1));
+  const periodDates: string[] = [];
+  for (let i = 0; i < days; i++) periodDates.push(addDays(startStr, i));
+  const inPeriod = (ms: number) => {
+    const d = dateStrOf(brusselsDateOf(ms));
+    return d >= startStr && d <= todayStr;
+  };
+
+  const bookingRows = await db.select().from(schema.bookings).where(eq(schema.bookings.businessId, biz.id));
+  const hourRows = await db.select().from(schema.openingHours).where(eq(schema.openingHours.businessId, biz.id));
+
+  const revenueByDay = periodDates.map((date) => ({ date, cents: 0 }));
+  const revenueMap = new Map(revenueByDay.map((d) => [d.date, d]));
+  let revenueTotalCents = 0;
+  let bookedMin = 0;
+  let upcomingCount = 0;
+  let cancelledCount = 0;
+  let noShowCount = 0;
+  const serviceCounts = new Map<string, number>();
+  for (const b of bookingRows) {
+    if (b.status === "confirmed" && b.startsAt > nowMs) upcomingCount += 1;
+    if (!inPeriod(b.startsAt)) continue;
+    if (b.status === "cancelled") {
+      cancelledCount += 1;
+      continue;
+    }
+    if (b.noShow) noShowCount += 1;
+    bookedMin += b.durationMin;
+    const cents = b.priceCents ?? 0;
+    revenueTotalCents += cents;
+    const day = revenueMap.get(dateStrOf(brusselsDateOf(b.startsAt)));
+    if (day) day.cents += cents;
+    serviceCounts.set(b.serviceLabel, (serviceCounts.get(b.serviceLabel) ?? 0) + 1);
+  }
+
+  // Openingsminuten in de periode: per dag (sluiten - openen - pauzes) x seats.
+  let openingMin = 0;
+  for (const date of periodDates) {
+    const wd = weekdayOf(date);
+    for (const h of hourRows) {
+      if (h.weekday !== wd) continue;
+      let mins = h.closeMin - h.openMin;
+      if (h.breakStartMin !== null && h.breakEndMin !== null) mins -= h.breakEndMin - h.breakStartMin;
+      openingMin += mins * biz.seats;
+    }
+  }
+  const occupancyRate =
+    openingMin > 0 ? Math.min(1, Math.round((bookedMin / openingMin) * 100) / 100) : 0;
+  const popularServices = [...serviceCounts.entries()]
+    .map(([serviceLabel, count]) => ({ serviceLabel, count }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 10);
+
+  return {
+    revenueByDay,
+    revenueTotalCents,
+    occupancyRate,
+    popularServices,
+    upcomingCount,
+    cancelledCount,
+    noShowCount,
+  };
+}
+
 const cancelBusinessBookingRequest = z.object({ ...authFields, bookingId: z.number().int().positive() });
 
 async function cancelBusinessBooking(db: Db, rawArgs: unknown): Promise<z.infer<typeof okResponse>> {
@@ -1020,11 +1851,15 @@ export const Actions = {
   getCatalog,
   findEarliest,
   listBusinesses,
+  getBusiness,
   getSlots,
   bookEarliest,
   bookSlot,
   myBookings,
+  getBookingByRef,
   cancelMyBooking,
+  addReview,
+  listReviews,
   aiChat,
   registerBusiness,
   loginBusiness,
@@ -1037,6 +1872,15 @@ export const Actions = {
   addBlockedPeriod,
   removeBlockedPeriod,
   cancelBusinessBooking,
+  addStaff,
+  updateStaff,
+  deleteStaff,
+  addStaffBlock,
+  removeStaffBlock,
+  getCustomers,
+  updateCustomerNote,
+  markNoShow,
+  getStats,
 };
 
 export type Actions = typeof Actions;

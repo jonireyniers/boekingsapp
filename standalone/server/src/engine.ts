@@ -203,16 +203,39 @@ export function hmOf(minutes: number): string {
 
 // --- Availability -------------------------------------------------------------
 
+export interface OpeningWindow {
+  openMin: number;
+  closeMin: number;
+  breakStartMin: number | null;
+  breakEndMin: number | null;
+}
+
+/** One staff member linked to a service, with their own blocks and bookings. */
+export interface StaffMember {
+  id: number;
+  name: string;
+  blocks: BlockedSpan[];
+  bookings: BookingSpan[];
+}
+
 export interface BizData {
   id: number;
   seats: number;
+  /** Default buffer (minutes) after each booking when the service has none. */
+  bufferMin: number;
   /** Opening windows per weekday (0 = Sunday); empty array = closed. */
-  windowsByWeekday: Map<number, { openMin: number; closeMin: number }[]>;
+  windowsByWeekday: Map<number, OpeningWindow[]>;
+  /** Staff linked to the service being checked; empty = seat-based availability. */
+  staff: StaffMember[];
 }
 
 export interface BookingSpan {
   startsAtMs: number;
   durationMin: number;
+  /** Staff member the booking is assigned to (null/undefined = unassigned). */
+  staffId?: number | null;
+  /** Effective buffer after this booking, in minutes. */
+  bufferMin?: number;
 }
 
 export interface BlockedSpan {
@@ -228,12 +251,49 @@ export interface SlotInfo {
   startsAtMs: number;
   totalSeats: number;
   freeSeats: number;
+  staffId: number | null;
+  staffName: string | null;
+}
+
+/** Splits a window at its break (if any) into one or two sub-windows. */
+function splitWindow(w: OpeningWindow): { openMin: number; closeMin: number }[] {
+  if (w.breakStartMin == null || w.breakEndMin == null) {
+    return [{ openMin: w.openMin, closeMin: w.closeMin }];
+  }
+  return [
+    { openMin: w.openMin, closeMin: w.breakStartMin },
+    { openMin: w.breakEndMin, closeMin: w.closeMin },
+  ];
+}
+
+/** End of the span a booking blocks, including its buffer. */
+function blockedEndMs(b: BookingSpan, defaultBufferMin: number): number {
+  return b.startsAtMs + (b.durationMin + (b.bufferMin ?? defaultBufferMin)) * 60_000;
+}
+
+/** True when a staff member is free for [startsAtMs, endsAtMs): no overlapping
+ *  own booking (with buffer), no overlapping unassigned booking and no block. */
+function isStaffFree(
+  m: StaffMember,
+  startsAtMs: number,
+  endsAtMs: number,
+  unassigned: BookingSpan[],
+  defaultBufferMin: number,
+): boolean {
+  if (m.blocks.some((b) => overlaps(startsAtMs, endsAtMs, b.startsAtMs, b.endsAtMs))) return false;
+  const spans = [...m.bookings, ...unassigned];
+  return !spans.some((b) => overlaps(startsAtMs, endsAtMs, b.startsAtMs, blockedEndMs(b, defaultBufferMin)));
 }
 
 /**
  * All bookable slots for one business + service duration on one Brussels date.
- * A slot is full when the number of overlapping real bookings reaches the
- * business's seats, or when it overlaps a blocked period.
+ * A window with a break is split in two. A slot is full when it overlaps a
+ * blocked period, or — seat-based — when the number of overlapping real
+ * bookings (each blocking [start, end + buffer]) reaches the business's
+ * seats. When the service has linked staff, availability is per staff member
+ * (capacity 1 each): a slot lists the first free staff member, with
+ * freeSeats = number of free staff members. With staffId, only that member's
+ * slots are returned.
  */
 export function slotsFor(
   biz: BizData,
@@ -242,24 +302,57 @@ export function slotsFor(
   bookings: BookingSpan[],
   blocked: BlockedSpan[],
   nowMs: number,
+  staffId?: number,
 ): SlotInfo[] {
   const windows = biz.windowsByWeekday.get(weekdayOf(dateStr));
   if (!windows || windows.length === 0) return [];
   const earliest = nowMs + LEAD_MIN * 60_000;
+  const staffList = staffId !== undefined ? biz.staff.filter((s) => s.id === staffId) : biz.staff;
+  const useStaff = staffList.length > 0;
+  // In staff mode an unassigned booking blocks every staff member.
+  const unassigned = useStaff ? bookings.filter((b) => b.staffId == null) : [];
   const out: SlotInfo[] = [];
   for (const w of windows) {
-    for (let t = w.openMin; t + durationMin <= w.closeMin; t += SLOT_STEP_MIN) {
-      const startsAtMs = brusselsToMs(dateStr, t);
-      if (startsAtMs <= earliest) continue;
-      const endsAtMs = startsAtMs + durationMin * 60_000;
-      if (blocked.some((b) => overlaps(startsAtMs, endsAtMs, b.startsAtMs, b.endsAtMs))) {
-        out.push({ startsAtMs, totalSeats: biz.seats, freeSeats: 0 });
-        continue;
+    for (const part of splitWindow(w)) {
+      for (let t = part.openMin; t + durationMin <= part.closeMin; t += SLOT_STEP_MIN) {
+        const startsAtMs = brusselsToMs(dateStr, t);
+        if (startsAtMs <= earliest) continue;
+        const endsAtMs = startsAtMs + durationMin * 60_000;
+        if (blocked.some((b) => overlaps(startsAtMs, endsAtMs, b.startsAtMs, b.endsAtMs))) {
+          out.push({
+            startsAtMs,
+            totalSeats: useStaff ? staffList.length : biz.seats,
+            freeSeats: 0,
+            staffId: null,
+            staffName: null,
+          });
+          continue;
+        }
+        if (useStaff) {
+          const freeStaff = staffList.filter((m) =>
+            isStaffFree(m, startsAtMs, endsAtMs, unassigned, biz.bufferMin),
+          );
+          const first = staffId !== undefined ? staffList[0] ?? null : freeStaff[0] ?? null;
+          out.push({
+            startsAtMs,
+            totalSeats: staffList.length,
+            freeSeats: freeStaff.length,
+            staffId: first ? first.id : null,
+            staffName: first ? first.name : null,
+          });
+        } else {
+          const taken = bookings.filter((b) =>
+            overlaps(startsAtMs, endsAtMs, b.startsAtMs, blockedEndMs(b, biz.bufferMin)),
+          ).length;
+          out.push({
+            startsAtMs,
+            totalSeats: biz.seats,
+            freeSeats: Math.max(0, biz.seats - taken),
+            staffId: null,
+            staffName: null,
+          });
+        }
       }
-      const taken = bookings.filter((b) =>
-        overlaps(startsAtMs, endsAtMs, b.startsAtMs, b.startsAtMs + b.durationMin * 60_000),
-      ).length;
-      out.push({ startsAtMs, totalSeats: biz.seats, freeSeats: Math.max(0, biz.seats - taken) });
     }
   }
   return out.sort((a, b) => a.startsAtMs - b.startsAtMs);
@@ -273,13 +366,17 @@ export function firstFreeSlot(
   blocked: BlockedSpan[],
   nowMs: number,
   onlyDateStr?: string,
+  staffId?: number,
 ): SlotInfo | null {
   const today = dateStrOf(brusselsDateOf(nowMs));
   if (onlyDateStr) {
-    return slotsFor(biz, durationMin, onlyDateStr, bookings, blocked, nowMs).find((s) => s.freeSeats > 0) ?? null;
+    return (
+      slotsFor(biz, durationMin, onlyDateStr, bookings, blocked, nowMs, staffId).find((s) => s.freeSeats > 0) ??
+      null
+    );
   }
   for (let day = 0; day < HORIZON_DAYS; day++) {
-    const first = slotsFor(biz, durationMin, addDays(today, day), bookings, blocked, nowMs).find(
+    const first = slotsFor(biz, durationMin, addDays(today, day), bookings, blocked, nowMs, staffId).find(
       (s) => s.freeSeats > 0,
     );
     if (first) return first;

@@ -1,12 +1,57 @@
-# Boekingsapp Lokeren — standalone
+# Boekingsapp — standalone
 
-Dit is de standalone-versie van de Boekingsapp Lokeren: een boekingsapp voor
-kappers, restaurants en schoonheidssalons in Lokeren, met onder andere
-"eerste vrije plek"-boeking en een AI-chat die helpt een afspraak te vinden.
+Dit is de standalone-versie van de Boekingsapp: een boekingsapp voor
+kleine handelaars in elke gemeente — kappers, restaurants,
+schoonheidssalons en andere zaken met afspraken. Klanten boeken de
+"eerste vrije plek" of een concreet tijdstip, met of zonder een
+voorkeursmedewerker; zaken beheren hun agenda, diensten, medewerkers,
+klanten en statistieken in een dashboard. Er is ook een AI-chat die helpt
+een afspraak te vinden.
 
 De app draait **zonder Muse-runtime**: een Hono-server op Node 20, een
 Vite/React-client en een Postgres-database (Drizzle ORM). De server serveert
 de gebouwde client statisch en biedt de API aan op `POST /api/<actie>`.
+
+**Migraties en voorbeeldzaken gebeuren automatisch bij het opstarten:**
+bij elke start voert de server alle openstaande migraties uit
+(`drizzle/`, idempotent via een tracking-tabel) en als de database nog
+leeg is, worden er voorbeeldzaken aangemaakt (zie
+[Voorbeeldzaken](#voorbeeldzaken)). Er is dus geen shell-toegang nodig
+om de app na een deploy werkend te krijgen.
+
+## Wat de app kan
+
+**Voor klanten**
+- "Eerste vrije plek" per behandeling, of boeken per zaak met datum- en
+  tijdslotkeuze — met keuze van medewerker ("om het even wie" of een
+  specifieke medewerker).
+- Zoeken en filteren op gemeente, categorie, maximumprijs, minimumscore
+  en "alleen eerst vrij"; sorteren op eerst vrij of best beoordeeld.
+- Zaakpagina's met foto, diensten en prijzen, openingsuren, score en
+  reviews.
+- Elke boeking krijgt een **referentiecode**; boekingen zijn op te zoeken
+  met die code en toe te voegen aan de agenda als **.ics-download**.
+- Eigen boekingen bekijken en annuleren via telefoonnummer (met het
+  annuleringsbeleid van de zaak: gratis tot X uur vooraf).
+- Na een afgelopen boeking de zaak beoordelen (1–5 sterren + tekst,
+  één review per boeking).
+- AI-chat (regelgebaseerd, zonder LLM) die helpt de eerste vrije plek
+  te vinden.
+
+**Voor zaken**
+- Aanmelden met diensten, prijzen en openingsuren; inloggen met een
+  toegangscode.
+- **Medewerkers** toevoegen, met per dienst een toewijzing (of "iedereen")
+  en eigen blokkades per medewerker.
+- **Pauzes** (bv. lunch) per dag en een **buffertijd** tussen afspraken
+  (per zaak of per dienst).
+- **Klantenbeheer**: klantenlijst met boekingsgeschiedenis, notities per
+  klant en no-show-markering.
+- **Statistieken**: omzet per dag/week/maand, bezettingsgraad,
+  populairste diensten, komende boekingen, annuleringen en no-shows.
+- Agenda met boekingen (met referentiecode, medewerker en review-status),
+  blokkades, diensten- en profielbeheer (gemeente, postcode,
+  annuleringstermijn, buffertijd).
 
 ## Snel starten (lokaal, met Docker)
 
@@ -43,9 +88,38 @@ Handige scripts (zie `package.json`):
 | `npm run dev:server` | Server in watch-modus (`tsx watch`) |
 | `npm run dev:client` | Vite dev-server op poort 5173 |
 | `npm run typecheck` | Typecheck van client én server |
-| `npm run migrate` | Migraties draaien tegen `DATABASE_URL` |
+| `npm run migrate` | Migraties draaien tegen `DATABASE_URL` (idempotent) |
+| `npm run seed` | Voorbeeldzaken aanmaken (alleen als de database leeg is) |
 | `npm run build` | Server + client bouwen |
 | `npm start` | Gebouwde server starten |
+
+## Voorbeeldzaken
+
+Bij een lege database maakt de server bij het opstarten automatisch 5
+voorbeeldzaken aan (na de migraties), duidelijk herkenbaar als voorbeeld
+(slug begint met `voorbeeld-`, blurb begint met `Voorbeeldzaak — `):
+
+| Zaak | Gemeente |
+| --- | --- |
+| Kapsalon Voorbeeld (Emma, Lotte) | Lokeren |
+| Restaurant Voorbeeld | Gent |
+| Schoonheidssalon Voorbeeld (Sophie) | Sint-Niklaas |
+| Kapsalon Voorbeeld Aalst (Jonas) | Aalst |
+| Restaurant Voorbeeld Dendermonde | Dendermonde |
+
+Elke zaak heeft diensten met prijzen, openingsuren (met lunchpauze waar
+van toepassing) en een toegangscode. **Toegangscode voor alle
+voorbeeldzaken: `demo1234`** (demo-code, geen geheim — zo kan je meteen
+inloggen op een voorbeeld-dashboard om te zien hoe het eruitziet).
+
+Handmatig seeden kan ook (idempotent — doet niets als er al zaken zijn):
+
+```bash
+npm run seed
+```
+
+Zodra er een echte zaak is aangemeld, gebeurt er niets meer met de seed:
+de check is "alleen als de businesses-tabel leeg is".
 
 ## Deploy naar Fly.io
 
@@ -117,19 +191,15 @@ zien.
 variables `DATABASE_URL` (Neon-connection string) en `NODE_ENV`
 (`production`) → **Create Web Service**.
 
-### Stap 4 — Migraties draaien (handmatig, één keer)
+### Stap 4 — Migraties en voorbeeldzaken (automatisch)
 
-Let op: Render's `preDeployCommand` (migraties automatisch vóór elke
-deploy) werkt alleen op **betaalde** webservices, dus op het gratis plan
-moeten de migraties handmatig:
-
-1. In het Render-dashboard: open de service → **Shell**.
-2. Draai: `node server/dist/migrate.js`
-3. Controleer dat de output eindigt met `Migraties voltooid.`
-
-(De Dockerfile compileert `migrate.ts` al naar `server/dist/migrate.js`;
-in de container is geen `tsx`, dus `npm run migrate` werkt daar niet.
-Lokaal blijft `npm run migrate` wel werken.)
+Niets te doen: de server voert bij het opstarten automatisch alle
+openstaande migraties uit (idempotent, via een tracking-tabel) en maakt
+bij een lege database de voorbeeldzaken aan (zie
+[Voorbeeldzaken](#voorbeeldzaken)). Na de eerste deploy staan de
+tabellen er dus vanzelf. Handmatig kan het nog steeds via de
+Render-Shell: `node server/dist/migrate.js` (en `npm run seed` werkt
+lokaal, niet in de container omdat daar geen `tsx` is).
 
 ### Stap 5 — Controleren
 
@@ -158,6 +228,31 @@ Lokaal blijft `npm run migrate` wel werken.)
   breken, omdat Render's proxy dan naar de verkeerde poort kijkt.
 - **Geen automatische migraties** op het gratis plan (zie stap 4).
 
+## Deploy naar Railway (gratis plan) + Neon (gratis Postgres)
+
+De app draait op dit moment live op Railway (gratis plan, $5 gebruik
+per maand, geen creditcard nodig) met de Neon-database hierboven.
+
+1. Maak een gratis account op [railway.com](https://railway.com) en
+   koppel je GitHub-account.
+2. **New Project → Deploy from GitHub repo** → kies
+   `jonireyniers/boekingsapp`.
+3. Stel de service in: **Root Directory** `standalone` (daar staat de
+   app + `Dockerfile`; Railway gebruikt die Dockerfile automatisch).
+4. Zet de omgevingsvariabele `DATABASE_URL` op de Neon-connection
+   string uit de Neon-stap hierboven.
+5. **Generate Domain** in de service-instellingen voor een publieke URL
+   (bv. `https://boekingsapp-production.up.railway.app`).
+6. Deploy: Railway bouwt de Docker-image en start de server. Bij het
+   opstarten draaien de migraties automatisch en worden bij een lege
+   database de voorbeeldzaken aangemaakt — er is geen shell-stap nodig.
+
+Gratis-beperkingen: de service slaapt na 5–10 min inactiviteit (eerste
+bezoek daarna duurt even tot hij wakker is); er is geen regiokeuze en
+geen eigen domein op het gratis plan. Na 30 dagen proef gaat het
+account over op het gratis plan ($5/maand); als het tegoed op is,
+stopt de service tot de volgende cyclus.
+
 ## Omgevingsvariabelen
 
 | Variabele | Verplicht | Voorbeeld |
@@ -184,8 +279,11 @@ Er zijn geen andere secrets nodig: geen e-mail-, sms- of betaalprovider.
   daarna ~1 min wakker worden) en op Neon slaapt de gratis compute na
   5 min inactiviteit (eerste databaseverbinding daarna enkele seconden
   trager). De eerste pagina na zo'n slaapperiode laadt trager. Er is geen SLA of gegarandeerde uptime.
-- **Live database-test staat nog open.** De migraties en de app zijn nog
-  niet tegen een echte Postgres getest tot de eerste deploy; de
-  functionele controle (registreren → inloggen met code → dienst/uren
-  beheren → boeken via "eerst vrij" en via tijdslot → dubbele boeking
-  geweigerd → annuleren → AI-chat) moet bij die eerste deploy gebeuren.
+- **Live database-test staat nog open.** De migraties, de seed en de app
+  zijn nog niet tegen een echte Postgres getest tot de eerste deploy met
+  de nieuwe code; de server migreert en seedt nu automatisch bij het
+  opstarten, dus de functionele controle (registreren → inloggen met
+  code → dienst/uren/medewerkers beheren → boeken via "eerst vrij" en
+  via tijdslot, ook met medewerkerkeuze → dubbele boeking geweigerd →
+  annuleren → review plaatsen → statistieken bekijken) moet bij die
+  eerste deploy gebeuren.

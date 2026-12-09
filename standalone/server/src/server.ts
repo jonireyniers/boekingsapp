@@ -7,6 +7,8 @@ import { serveStatic } from "@hono/node-server/serve-static";
 import { z } from "zod";
 import { Actions } from "./actions.js";
 import { db } from "./db.js";
+import { runMigrations } from "./migrate.js";
+import { seedExamples } from "./seed.js";
 
 const app = new Hono();
 
@@ -64,6 +66,31 @@ if (distExists) {
 app.notFound((c) => c.text("Niet gevonden.", 404));
 
 const port = Number(process.env.PORT ?? 3000);
+
+// Bij het opstarten eerst alle openstaande migraties uitvoeren
+// (idempotent via schema_migrations), zodat de databasetabellen altijd
+// bestaan voordat de server luistert.
+if (!process.env.DATABASE_URL) {
+  console.error("DATABASE_URL ontbreekt. Zet DATABASE_URL in de omgeving en start de server opnieuw.");
+  process.exit(1);
+}
+try {
+  await runMigrations();
+} catch (err) {
+  console.error("Server start niet: migratie mislukt:", err instanceof Error ? err.message : err);
+  process.exit(1);
+}
+
+// Lege database? Vul hem met voorbeeldzaken, zodat de app niet leeg is.
+// Idempotent: seedExamples doet niets als er al zaken in de database staan.
+try {
+  if (await seedExamples(db)) {
+    console.log("Voorbeeldzaken aangemaakt.");
+  }
+} catch (err) {
+  console.error("Server start niet: seed mislukt:", err instanceof Error ? err.message : err);
+  process.exit(1);
+}
 
 serve({ fetch: app.fetch, port }, (info) => {
   console.log(
