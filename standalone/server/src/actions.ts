@@ -1264,13 +1264,19 @@ async function aiChat(db: Db, rawArgs: unknown) {
   let noAvailability = false;
   let assistantMessage = "";
 
-  if (state.category && state.templateId && state.timing) {
+  // Een tijdvenster zonder expliciete timing ("ik kan elke dag na 16 uur")
+  // betekent: zo snel mogelijk binnen dat venster. De timing zelf wordt
+  // niet opgeslagen, zodat een latere expliciete dag ("morgen") nog werkt.
+  const effectiveTiming: TimingPref | null =
+    state.timing ?? (state.afterMin != null || state.beforeMin != null ? "asap" : null);
+
+  if (state.category && state.templateId && effectiveTiming) {
     const template = getTemplate(state.category, state.templateId);
     if (template) {
       const nowMs = Date.now();
       const today = dateStrOf(brusselsDateOf(nowMs));
       const onlyDate =
-        state.timing === "today" ? today : state.timing === "tomorrow" ? addDays(today, 1) : undefined;
+        effectiveTiming === "today" ? today : effectiveTiming === "tomorrow" ? addDays(today, 1) : undefined;
       const best = await findEarliestCandidate(db, state.category, state.templateId, nowMs, onlyDate, undefined, {
         afterMin: state.afterMin,
         beforeMin: state.beforeMin,
@@ -1290,7 +1296,7 @@ async function aiChat(db: Db, rawArgs: unknown) {
       } else {
         noAvailability = true;
         const whenText =
-          state.timing === "today" ? "vandaag" : state.timing === "tomorrow" ? "morgen" : "de komende twee weken";
+          effectiveTiming === "today" ? "vandaag" : effectiveTiming === "tomorrow" ? "morgen" : "de komende twee weken";
         assistantMessage = `Er is ${whenText} helaas nergens een vrije plek voor ${template.label.toLowerCase()}${formatTimeWindow(state)} in je buurt. Wil je een ander moment proberen?`;
         // Alleen de timing resetten: het tijdvenster ("na 16 uur") blijft
         // gelden als de gebruiker daarna een andere dag kiest.
