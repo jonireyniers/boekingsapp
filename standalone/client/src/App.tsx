@@ -430,7 +430,7 @@ function AiChat({ onConfirmed }: { onConfirmed: (b: Booking) => void }) {
   const [open, setOpen] = useState(false);
   const [messages, setMessages] = useState<ChatMsg[]>([]);
   const [input, setInput] = useState("");
-  const [state, setState] = useState<AiState>({ category: null, templateId: null, timing: null, name: null, afterMin: null, beforeMin: null, manage: null, refCode: null, managePhone: null, pendingReschedule: null });
+  const [state, setState] = useState<AiState>({ category: null, templateId: null, timing: null, name: null, afterMin: null, beforeMin: null, manage: null, refCode: null, managePhone: null, manageTarget: null, pendingReschedule: null });
   const [quickReplies, setQuickReplies] = useState<string[]>([]);
   const [proposal, setProposal] = useState<AiProposal | null>(null);
   const [name, setName] = useState("");
@@ -487,7 +487,7 @@ function AiChat({ onConfirmed }: { onConfirmed: (b: Booking) => void }) {
         ...prev,
         { role: "assistant", content: "Je boeking staat genoteerd. Tot dan!" },
       ]);
-      setState({ category: null, templateId: null, timing: null, name: null, afterMin: null, beforeMin: null, manage: null, refCode: null, managePhone: null, pendingReschedule: null });
+      setState({ category: null, templateId: null, timing: null, name: null, afterMin: null, beforeMin: null, manage: null, refCode: null, managePhone: null, manageTarget: null, pendingReschedule: null });
       onConfirmed(r.booking);
     },
     onError: (e) => setBookError(e instanceof Error ? e.message : "Boeken is niet gelukt."),
@@ -495,7 +495,7 @@ function AiChat({ onConfirmed }: { onConfirmed: (b: Booking) => void }) {
 
   const restart = () => {
     setMessages([]);
-    setState({ category: null, templateId: null, timing: null, name: null, afterMin: null, beforeMin: null, manage: null, refCode: null, managePhone: null, pendingReschedule: null });
+    setState({ category: null, templateId: null, timing: null, name: null, afterMin: null, beforeMin: null, manage: null, refCode: null, managePhone: null, manageTarget: null, pendingReschedule: null });
     setQuickReplies([]);
     setProposal(null);
   };

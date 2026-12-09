@@ -610,6 +610,15 @@ interface AiState {
   refCode: string | null;
   /** Telefoonnummer van de te beheren boeking (als er geen code is). */
   managePhone: string | null;
+  /** Doel van een verzetting (dag en/of tijdvenster), bewaard over beurten
+   *  heen: de gebruiker geeft het doel vaak in een andere beurt dan de
+   *  referentiecode. Een nieuw doel overschrijft alleen de velden die het
+   *  zelf noemt (bv. een nieuwe dag behoudt het oude uur). */
+  manageTarget: {
+    onlyDateStr: string | null;
+    afterMin: number | null;
+    beforeMin: number | null;
+  } | null;
   /** Voorgesteld nieuw tijdstip voor verzetten, wacht op "ja" van de gebruiker. */
   pendingReschedule: {
     bookingId: number;
@@ -630,6 +639,7 @@ const freshAiState: AiState = {
   manage: null,
   refCode: null,
   managePhone: null,
+  manageTarget: null,
   pendingReschedule: null,
 };
 
@@ -981,6 +991,22 @@ async function handleManageChat(
     state = { ...state, pendingReschedule: null };
   }
 
+  // Doel van de verzetting uit dit bericht, samengevoegd met het bewaarde
+  // doel uit een eerdere beurt (doel en code komen vaak in aparte
+  // berichten). Een nieuw doel overschrijft alleen de velden die het zelf
+  // noemt.
+  const targetNow = targetFromText(lastUserText, nowMs);
+  if (targetNow.onlyDateStr !== undefined || targetNow.afterMin !== null || targetNow.beforeMin !== null) {
+    state = {
+      ...state,
+      manageTarget: {
+        onlyDateStr: targetNow.onlyDateStr ?? state.manageTarget?.onlyDateStr ?? null,
+        afterMin: targetNow.afterMin ?? state.manageTarget?.afterMin ?? null,
+        beforeMin: targetNow.beforeMin ?? state.manageTarget?.beforeMin ?? null,
+      },
+    };
+  }
+
   // 2. Boeking opzoeken via referentiecode of telefoonnummer.
   let booking: BookingRow | null = null;
   if (state.refCode) {
@@ -1057,8 +1083,11 @@ async function handleManageChat(
       state: freshAiState,
     };
   }
-  const target = targetFromText(lastUserText, nowMs);
-  if (!target.onlyDateStr && target.afterMin === null && target.beforeMin === null) {
+  const target = state.manageTarget ?? { onlyDateStr: null, afterMin: null, beforeMin: null };
+  const onlyDateStr = target.onlyDateStr ?? undefined;
+  const afterMin = target.afterMin;
+  const beforeMin = target.beforeMin;
+  if (!onlyDateStr && afterMin === null && beforeMin === null) {
     return {
       message:
         "Naar wanneer wil je je afspraak verzetten? Bijvoorbeeld: morgen om 16 uur, of vrijdag in de voormiddag.",
@@ -1066,16 +1095,14 @@ async function handleManageChat(
       state,
     };
   }
-  const slot = await firstSlotForBooking(db, booking, service, nowMs, target.onlyDateStr, {
-    afterMin: target.afterMin,
-    beforeMin: target.beforeMin,
+  const slot = await firstSlotForBooking(db, booking, service, nowMs, onlyDateStr, {
+    afterMin,
+    beforeMin,
   });
   if (!slot) {
-    const whenText = target.onlyDateStr
-      ? `op ${nlDateLabel(target.onlyDateStr)}`
-      : "de komende twee weken";
+    const whenText = onlyDateStr ? `op ${nlDateLabel(onlyDateStr)}` : "de komende twee weken";
     return {
-      message: `Er is ${whenText} helaas geen vrije plek voor ${service.label.toLowerCase()}${formatTimeWindow({ afterMin: target.afterMin, beforeMin: target.beforeMin })}. Wil je een ander moment proberen?`,
+      message: `Er is ${whenText} helaas geen vrije plek voor ${service.label.toLowerCase()}${formatTimeWindow({ afterMin, beforeMin })}. Wil je een ander moment proberen?`,
       quickReplies: [],
       state,
     };
@@ -1830,6 +1857,14 @@ const aiChatRequest = z.object({
       manage: z.enum(["cancel", "reschedule"]).nullable().optional(),
       refCode: z.string().max(20).nullable().optional(),
       managePhone: z.string().max(24).nullable().optional(),
+      manageTarget: z
+        .object({
+          onlyDateStr: z.string().nullable(),
+          afterMin: z.number().int().min(0).max(1439).nullable(),
+          beforeMin: z.number().int().min(0).max(1439).nullable(),
+        })
+        .nullable()
+        .optional(),
       pendingReschedule: z
         .object({
           bookingId: z.number().int().positive(),
@@ -1855,6 +1890,7 @@ async function aiChat(db: Db, rawArgs: unknown) {
     manage: args.state?.manage ?? null,
     refCode: args.state?.refCode ?? null,
     managePhone: args.state?.managePhone ?? null,
+    manageTarget: args.state?.manageTarget ?? null,
     pendingReschedule: args.state?.pendingReschedule ?? null,
   };
   // Deterministische extractie (geen LLM in de standalone-versie).
@@ -1883,7 +1919,15 @@ async function aiChat(db: Db, rawArgs: unknown) {
   if (lastUser) {
     const intent = detectManageIntent(lastUser.content);
     if (intent && intent !== state.manage) {
-      state = { ...state, manage: intent, pendingReschedule: null, timing: null, afterMin: null, beforeMin: null };
+      state = {
+        ...state,
+        manage: intent,
+        pendingReschedule: null,
+        manageTarget: null,
+        timing: null,
+        afterMin: null,
+        beforeMin: null,
+      };
     }
     if (state.manage) {
       const code = extractRefCode(lastUser.content);
