@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Ban, BarChart3, MessageSquare, Plus, Trash2, Users } from "lucide-react";
+import { Ban, BarChart3, Bell, MessageSquare, Plus, Trash2, Users } from "lucide-react";
 import { api, type ApiResponse } from "../api";
 import {
   brusselsToMs,
@@ -419,6 +419,98 @@ export function ReviewsSection({ businessId }: { businessId: number }) {
             ))}
           </ul>
         </>
+      )}
+    </section>
+  );
+}
+
+// --- Wachtlijst --------------------------------------------------------------------
+
+function hmLabel(minutes: number): string {
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${p(Math.floor(minutes / 60))}:${p(minutes % 60)}`;
+}
+
+function waitlistWindowLabel(e: { date: string | null; afterMin: number | null; beforeMin: number | null }): string {
+  const day = e.date ? fullDateFmt.format(new Date(`${e.date}T12:00:00`)) : "elke dag";
+  const win =
+    e.afterMin !== null && e.beforeMin !== null
+      ? ` tussen ${hmLabel(e.afterMin)} en ${hmLabel(e.beforeMin)}`
+      : e.afterMin !== null
+        ? ` vanaf ${hmLabel(e.afterMin)}`
+        : e.beforeMin !== null
+          ? ` vóór ${hmLabel(e.beforeMin)}`
+          : "";
+  return `${day}${win}`;
+}
+
+export function WaitlistSection({ auth }: { auth: Session }) {
+  const queryClient = useQueryClient();
+  const waitlist = useQuery({
+    queryKey: ["waitlist", auth.businessId],
+    queryFn: () => api.listWaitlist({ ...auth }),
+  });
+  const removeEntry = useMutation({
+    mutationFn: async (waitlistId: number) => await api.removeWaitlistEntry({ ...auth, waitlistId }),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["waitlist", auth.businessId] }),
+  });
+  const entries = waitlist.data?.entries ?? [];
+  const withFreeSlot = entries.filter((e) => e.freeSlotMs !== null);
+  return (
+    <section aria-label="Wachtlijst">
+      <SectionTitle icon={<Bell size={20} aria-hidden />}>Wachtlijst</SectionTitle>
+      <p className="mt-1 text-sm text-[var(--dim)]">
+        Klanten die geen plek vonden, kunnen zich hier aanmelden. Zodra er een plek vrijkomt die past, zie je dat hier
+        meteen — bel de klant om de plek aan te bieden.
+      </p>
+      {waitlist.isLoading && <p className="mt-2 text-sm text-[var(--dim)]">Wachtlijst laden…</p>}
+      <ErrorText error={waitlist.error ?? removeEntry.error} />
+      {withFreeSlot.length > 0 && (
+        <div className="mt-3 rounded-2xl border-2 border-[var(--accent)] bg-[var(--surface)] p-3">
+          <p className="font-bold text-[var(--text)]">Er is een plek vrijgekomen!</p>
+          {withFreeSlot.map((e) => (
+            <p key={e.id} className="mt-1 text-sm text-[var(--text)]">
+              {e.customerName} ({e.customerPhone}) wacht op {e.serviceLabel} — {waitlistWindowLabel(e)}. Vrij:{" "}
+              <strong>{whenLabel(e.freeSlotMs!)}</strong>. Bel de klant om de plek aan te bieden.
+            </p>
+          ))}
+        </div>
+      )}
+      {entries.length === 0 && !waitlist.isLoading ? (
+        <p className="mt-3 rounded-2xl border border-dashed border-[var(--border)] p-4 text-center text-sm text-[var(--dim)]">
+          Niemand op de wachtlijst.
+        </p>
+      ) : (
+        <div className="mt-3 grid gap-2">
+          {entries.map((e) => (
+            <div
+              key={e.id}
+              className="flex items-start justify-between gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3"
+            >
+              <div>
+                <p className="font-bold text-[var(--text)]">
+                  {e.customerName} · {e.customerPhone}
+                </p>
+                <p className="text-sm text-[var(--dim)]">
+                  {e.serviceLabel} — {waitlistWindowLabel(e)}
+                </p>
+                {e.freeSlotMs !== null && (
+                  <p className="mt-1 text-sm font-semibold text-[var(--accent)]">
+                    Plek vrij: {whenLabel(e.freeSlotMs)}
+                  </p>
+                )}
+              </div>
+              <button
+                className="rounded-lg p-2 text-red-600 min-h-9"
+                aria-label="Verwijder wachtlijst-item"
+                onClick={() => removeEntry.mutate(e.id)}
+                disabled={removeEntry.isPending}
+              >
+                <Trash2 size={16} aria-hidden />
+              </button>
+            </div>
+          ))}
+        </div>
       )}
     </section>
   );

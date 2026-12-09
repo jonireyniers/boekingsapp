@@ -154,3 +154,33 @@ export const reviews = pgTable("reviews", {
     .notNull()
     .$defaultFn(() => Date.now()),
 });
+
+/** One waitlist entry: a customer waiting for a free slot at a business.
+ *  date is "YYYY-MM-DD" (Brussels) or null = any day; afterMin/beforeMin
+ *  are minutes after midnight, or null = no time window. */
+export const waitlist = pgTable("waitlist", {
+  id: bigserial("id", { mode: "number" }).primaryKey(),
+  businessId: bigint("business_id", { mode: "number" }).notNull(),
+  serviceId: bigint("service_id", { mode: "number" }).notNull(),
+  date: text("date"),
+  afterMin: integer("after_min"),
+  beforeMin: integer("before_min"),
+  customerName: text("customer_name").notNull(),
+  customerPhone: text("customer_phone").notNull(),
+  createdAt: bigint("created_at", { mode: "number" })
+    .notNull()
+    .$defaultFn(() => Date.now()),
+});
+
+/** A closed period of a business (holiday, …): no slots on any day from
+ *  startDate to endDate inclusive, both "YYYY-MM-DD" (Brussels). */
+export const businessClosures = pgTable("business_closures", {
+  id: bigserial("id", { mode: "number" }).primaryKey(),
+  businessId: bigint("business_id", { mode: "number" }).notNull(),
+  startDate: text("start_date").notNull(),
+  endDate: text("end_date").notNull(),
+  reason: text("reason").notNull().default(""),
+  createdAt: bigint("created_at", { mode: "number" })
+    .notNull()
+    .$defaultFn(() => Date.now()),
+});

@@ -60,6 +60,7 @@ export function BusinessPage({
   const [name, setName] = useState(customerName);
   const [phone, setPhone] = useState(customerPhone);
   const [slotError, setSlotError] = useState<string | null>(null);
+  const [waitlistSuccess, setWaitlistSuccess] = useState(false);
 
   const biz: BizDetail["business"] | undefined = detail.data?.business;
   const services = detail.data?.services ?? [];
@@ -100,6 +101,20 @@ export function BusinessPage({
       onConfirmed(r.booking);
     },
     onError: (e) => setSlotError(e instanceof Error ? e.message : "Boeken is niet gelukt."),
+  });
+
+  const addWaitlist = useMutation({
+    mutationFn: async () => {
+      if (!service || !biz) throw new Error("Kies eerst een dienst.");
+      return await api.addWaitlistEntry({
+        businessId: biz.id,
+        serviceId: service.id,
+        date: dateStr,
+        name: name.trim(),
+        phone: phone.trim(),
+      });
+    },
+    onSuccess: () => setWaitlistSuccess(true),
   });
 
   if (detail.isLoading) return <p className="mt-4 text-[var(--dim)]">Zaak laden…</p>;
@@ -166,6 +181,7 @@ export function BusinessPage({
             onClick={() => {
               setServiceId(s.id);
               setStaffId(undefined);
+              setWaitlistSuccess(false);
             }}
             aria-pressed={service?.id === s.id}
             className={`flex items-center justify-between gap-3 rounded-2xl border p-3 text-left ${
@@ -226,7 +242,10 @@ export function BusinessPage({
               return (
                 <button
                   key={ds}
-                  onClick={() => setDayOffset(i)}
+                  onClick={() => {
+                    setDayOffset(i);
+                    setWaitlistSuccess(false);
+                  }}
                   aria-pressed={dayOffset === i}
                   className={`rounded-full px-3 py-2 text-sm font-semibold min-h-9 ${
                     dayOffset === i
@@ -287,6 +306,31 @@ export function BusinessPage({
               className={inputCls}
             />
           </div>
+          {service && !slots.isLoading && (slots.data?.slots ?? []).every((s) => s.freeSeats <= 0) && (
+            <div className="mt-3 rounded-2xl border border-dashed border-[var(--border)] p-3">
+              <p className="font-bold text-[var(--text)]">Geen plek vrij op deze dag?</p>
+              <p className="mt-1 text-sm text-[var(--dim)]">
+                Zet je op de wachtlijst voor {service.label} op {dayChipLabel(dateStr, dayOffset)}. Zodra er een plek
+                vrijkomt, neemt de zaak contact met je op.
+              </p>
+              {waitlistSuccess ? (
+                <p className="mt-2 text-sm font-semibold text-[var(--accent)]">
+                  Je staat op de wachtlijst. De zaak neemt contact met je op zodra er een plek vrijkomt.
+                </p>
+              ) : (
+                <>
+                  <button
+                    className={`${ghostBtn} mt-2`}
+                    disabled={addWaitlist.isPending || !name.trim() || phone.trim().length < 6}
+                    onClick={() => addWaitlist.mutate()}
+                  >
+                    Zet me op de wachtlijst
+                  </button>
+                  <ErrorText error={addWaitlist.error} />
+                </>
+              )}
+            </div>
+          )}
           {(!name.trim() || phone.trim().length < 6) && (
             <p className="mt-1 text-xs text-[var(--dim)]">
               Vul je naam en telefoonnummer in, tik daarna op een vrij tijdstip om te boeken.

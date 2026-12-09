@@ -191,6 +191,34 @@ export function brusselsToMs(dateStr: string, minutes: number): number {
   return utc;
 }
 
+/** "donderdag 10 december" voor een "YYYY-MM-DD"-datum. */
+export function nlDateLabel(dateStr: string): string {
+  const [y = 1970, mo = 1, d = 1] = dateStr.split("-").map(Number);
+  return new Intl.DateTimeFormat("nl-BE", {
+    timeZone: "UTC",
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+  }).format(new Date(Date.UTC(y, mo - 1, d, 12)));
+}
+
+const nlDateTimeFmt = new Intl.DateTimeFormat("nl-BE", {
+  timeZone: TZ,
+  weekday: "long",
+  day: "numeric",
+  month: "long",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+
+/** "donderdag 10 december om 16:00" voor een epoch-ms (Brusselse wandklok). */
+export function nlDateTimeLabel(ms: number): string {
+  const parts = nlDateTimeFmt.formatToParts(new Date(ms));
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+  return `${get("weekday")} ${get("day")} ${get("month")} om ${get("hour")}:${get("minute")}`;
+}
+
 export function parseHm(hm: string): number {
   const [h = 0, m = 0] = hm.split(":").map(Number);
   return h * 60 + m;
@@ -230,6 +258,8 @@ export interface BizData {
 }
 
 export interface BookingSpan {
+  /** Database-id van de boeking (om één boeking uit te sluiten bij verzetten). */
+  id?: number;
   startsAtMs: number;
   durationMin: number;
   /** Staff member the booking is assigned to (null/undefined = unassigned). */
@@ -241,6 +271,14 @@ export interface BookingSpan {
 export interface BlockedSpan {
   startsAtMs: number;
   endsAtMs: number;
+}
+
+/** Een sluitingsperiode (startDate t/m endDate, "YYYY-MM-DD") als één
+ *  geblokkeerd tijdvak: van 00:00 op de startdag tot 24:00 op de einddag
+ *  (Brusselse wandklok). Zo slaan slotsFor/firstFreeSlot gesloten dagen
+ *  automatisch over, ook voor "Eerst vrij" en de chat. */
+export function closureToBlockedSpan(startDate: string, endDate: string): BlockedSpan {
+  return { startsAtMs: brusselsToMs(startDate, 0), endsAtMs: brusselsToMs(endDate, 24 * 60) };
 }
 
 function overlaps(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {

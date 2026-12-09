@@ -38,8 +38,11 @@ const CATEGORY_IMAGES: Record<string, string> = {
 };
 
 import {
+  addDaysStr,
   brusselsToMs,
   centsToEuroInput,
+  dateStrOfMs,
+  dayChipLabel,
   downloadIcs,
   euroInputToCents,
   fullDateFmt,
@@ -49,6 +52,7 @@ import {
   parseHmClient,
   priceLabel,
   primaryBtn,
+  timeFmt,
   todayStr,
   WEEKDAYS,
   whenLabel,
@@ -56,7 +60,7 @@ import {
 import { BusinessPage } from "./components/BusinessPage";
 import { BookingConfirmation } from "./components/Confirmation";
 import { ReviewForm } from "./components/ReviewForm";
-import { CustomersSection, ReviewsSection, StaffSection, StatsSection } from "./components/DashboardExtras";
+import { CustomersSection, ReviewsSection, StaffSection, StatsSection, WaitlistSection } from "./components/DashboardExtras";
 import { Stars } from "./components/Stars";
 
 function ErrorText({ error }: { error: unknown }) {
@@ -426,7 +430,7 @@ function AiChat({ onConfirmed }: { onConfirmed: (b: Booking) => void }) {
   const [open, setOpen] = useState(false);
   const [messages, setMessages] = useState<ChatMsg[]>([]);
   const [input, setInput] = useState("");
-  const [state, setState] = useState<AiState>({ category: null, templateId: null, timing: null, name: null, afterMin: null, beforeMin: null });
+  const [state, setState] = useState<AiState>({ category: null, templateId: null, timing: null, name: null, afterMin: null, beforeMin: null, manage: null, refCode: null, managePhone: null, pendingReschedule: null });
   const [quickReplies, setQuickReplies] = useState<string[]>([]);
   const [proposal, setProposal] = useState<AiProposal | null>(null);
   const [name, setName] = useState("");
@@ -483,7 +487,7 @@ function AiChat({ onConfirmed }: { onConfirmed: (b: Booking) => void }) {
         ...prev,
         { role: "assistant", content: "Je boeking staat genoteerd. Tot dan!" },
       ]);
-      setState({ category: null, templateId: null, timing: null, name: null, afterMin: null, beforeMin: null });
+      setState({ category: null, templateId: null, timing: null, name: null, afterMin: null, beforeMin: null, manage: null, refCode: null, managePhone: null, pendingReschedule: null });
       onConfirmed(r.booking);
     },
     onError: (e) => setBookError(e instanceof Error ? e.message : "Boeken is niet gelukt."),
@@ -491,7 +495,7 @@ function AiChat({ onConfirmed }: { onConfirmed: (b: Booking) => void }) {
 
   const restart = () => {
     setMessages([]);
-    setState({ category: null, templateId: null, timing: null, name: null, afterMin: null, beforeMin: null });
+    setState({ category: null, templateId: null, timing: null, name: null, afterMin: null, beforeMin: null, manage: null, refCode: null, managePhone: null, pendingReschedule: null });
     setQuickReplies([]);
     setProposal(null);
   };
@@ -663,6 +667,35 @@ function MyBookingCard({
     },
   });
 
+  // Afspraak verzetten: nieuwe dag + tijd kiezen uit de vrije slots
+  // (zelfde dienst; dezelfde medewerker als die vaststond).
+  const [rescheduling, setRescheduling] = useState(false);
+  const [resDate, setResDate] = useState(dateStrOfMs(booking.startsAtMs));
+  const [resSlotMs, setResSlotMs] = useState<number | null>(null);
+  const [resSuccess, setResSuccess] = useState(false);
+  const resSlots = useQuery({
+    queryKey: ["slots", booking.businessId, booking.serviceId, resDate, booking.staffId ?? null],
+    queryFn: () =>
+      api.getSlots({
+        businessId: booking.businessId,
+        serviceId: booking.serviceId!,
+        date: resDate,
+        staffId: booking.staffId ?? undefined,
+      }),
+    enabled: rescheduling && booking.serviceId !== null,
+  });
+  const reschedule = useMutation({
+    mutationFn: async (startsAtMs: number) =>
+      await api.rescheduleBooking({ bookingId: booking.id, phone, startsAtMs }),
+    onSuccess: () => {
+      setResSlotMs(null);
+      setRescheduling(false);
+      setResSuccess(true);
+      void queryClient.invalidateQueries({ queryKey: ["myBookings"] });
+      void queryClient.invalidateQueries({ queryKey: ["bookingByRef"] });
+    },
+  });
+
   return (
     <div
       className={`rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 ${booking.status === "cancelled" ? "opacity-70" : ""}`}
@@ -693,15 +726,97 @@ function MyBookingCard({
           </p>
         </div>
         {isUpcoming && (
-          <button
-            className="shrink-0 rounded-xl border border-red-300 px-3 py-2 text-sm font-semibold text-red-700 disabled:opacity-50 dark:border-red-800 dark:text-red-400 min-h-9"
-            disabled={cancel.isPending}
-            onClick={() => cancel.mutate()}
-          >
-            Annuleer
-          </button>
+          <div className="flex shrink-0 flex-col gap-2">
+            <button
+              className="rounded-xl border border-red-300 px-3 py-2 text-sm font-semibold text-red-700 disabled:opacity-50 dark:border-red-800 dark:text-red-400 min-h-9"
+              disabled={cancel.isPending}
+              onClick={() => cancel.mutate()}
+            >
+              Annuleer
+            </button>
+            {booking.serviceId !== null && (
+              <button
+                className="rounded-xl border border-[var(--border)] px-3 py-2 text-sm font-semibold text-[var(--text)] disabled:opacity-50 min-h-9"
+                disabled={reschedule.isPending}
+                onClick={() => setRescheduling((v) => !v)}
+              >
+                {rescheduling ? "Sluiten" : "Verzetten"}
+              </button>
+            )}
+          </div>
         )}
       </div>
+      {resSuccess && (
+        <p className="mt-2 text-sm font-semibold text-[var(--accent)]">Je afspraak is verzet.</p>
+      )}
+      {isUpcoming && rescheduling && (
+        <div className="mt-3 rounded-2xl border border-[var(--border)] p-3">
+          <p className="text-sm font-semibold text-[var(--text)]">
+            Kies een nieuwe dag en tijd{booking.staffName ? ` — je blijft bij ${booking.staffName}` : ""}
+          </p>
+          <div className="mt-2 flex flex-wrap gap-1.5" role="group" aria-label="Kies een nieuwe dag">
+            {Array.from({ length: 14 }, (_, i) => {
+              const ds = addDaysStr(todayStr(), i);
+              return (
+                <button
+                  key={ds}
+                  onClick={() => {
+                    setResDate(ds);
+                    setResSlotMs(null);
+                  }}
+                  aria-pressed={resDate === ds}
+                  className={`rounded-full px-3 py-2 text-sm font-semibold min-h-9 ${
+                    resDate === ds
+                      ? "bg-[var(--accent)] text-[var(--on-accent)]"
+                      : "border border-[var(--border)] text-[var(--text)]"
+                  }`}
+                >
+                  {dayChipLabel(ds, i)}
+                </button>
+              );
+            })}
+          </div>
+          <div className="mt-3 grid grid-cols-3 gap-2 sm:grid-cols-4">
+            {resSlots.isLoading && <p className="col-span-full text-sm text-[var(--dim)]">Tijden laden…</p>}
+            {!resSlots.isLoading &&
+              (resSlots.data?.slots ?? []).every((s) => s.freeSeats <= 0) && (
+                <p className="col-span-full text-sm text-[var(--dim)]">
+                  Geen vrije plekken op deze dag. Kies een andere dag.
+                </p>
+              )}
+            {(resSlots.data?.slots ?? []).map((slot) => (
+              <button
+                key={slot.startsAtMs}
+                disabled={slot.freeSeats <= 0 || reschedule.isPending}
+                onClick={() => setResSlotMs(slot.startsAtMs)}
+                aria-pressed={resSlotMs === slot.startsAtMs}
+                className={`rounded-xl border px-2 py-2.5 text-center disabled:opacity-40 ${
+                  resSlotMs === slot.startsAtMs
+                    ? "border-[var(--accent)] ring-1 ring-[var(--accent)]"
+                    : "border-[var(--border)]"
+                }`}
+              >
+                <span className="block font-bold text-[var(--text)]">{timeFmt.format(new Date(slot.startsAtMs))}</span>
+                <span className="block text-xs text-[var(--dim)]">
+                  {slot.freeSeats <= 0 ? "Volzet" : "Vrij"}
+                </span>
+              </button>
+            ))}
+          </div>
+          <ErrorText error={resSlots.error ?? reschedule.error} />
+          <button
+            className={`${primaryBtn} mt-3 w-full`}
+            disabled={resSlotMs === null || reschedule.isPending}
+            onClick={() => resSlotMs !== null && reschedule.mutate(resSlotMs)}
+          >
+            {reschedule.isPending
+              ? "Bezig…"
+              : resSlotMs !== null
+                ? `Verzet naar ${whenLabel(resSlotMs)}`
+                : "Kies eerst een tijdstip"}
+          </button>
+        </div>
+      )}
       {isUpcoming && (
         <p className="mt-2 text-xs text-[var(--dim)]">
           {cancelHours !== undefined
@@ -1382,6 +1497,7 @@ function BusinessDashboard({ session, onLogout }: { session: Session; onLogout: 
   const [newService, setNewService] = useState({ label: "", durationMin: 30, priceStr: "", bufferStr: "" });
   const [newServiceStaff, setNewServiceStaff] = useState<number[]>([]);
   const [block, setBlock] = useState({ date: todayStr(), start: "00:00", end: "23:59", reason: "" });
+  const [closure, setClosure] = useState({ start: todayStr(), end: todayStr(), reason: "" });
 
   useEffect(() => {
     if (dash.data && profile === null) {
@@ -1474,6 +1590,20 @@ function BusinessDashboard({ session, onLogout }: { session: Session; onLogout: 
   });
   const removeBlock = useMutation({
     mutationFn: async (blockedId: number) => await api.removeBlockedPeriod({ ...auth, blockedId }),
+    onSuccess: invalidate,
+  });
+  const addClosure = useMutation({
+    mutationFn: async () =>
+      await api.addBusinessClosure({
+        ...auth,
+        startDate: closure.start,
+        endDate: closure.end,
+        reason: closure.reason.trim() || undefined,
+      }),
+    onSuccess: invalidate,
+  });
+  const removeClosure = useMutation({
+    mutationFn: async (closureId: number) => await api.removeBusinessClosure({ ...auth, closureId }),
     onSuccess: invalidate,
   });
   const cancelBooking = useMutation({
@@ -1638,6 +1768,43 @@ function BusinessDashboard({ session, onLogout }: { session: Session; onLogout: 
           <Ban size={16} aria-hidden /> Blokkeer deze periode
         </button>
       </section>
+
+      <section aria-label="Sluitingsdagen">
+        <h4 className="flex items-center gap-2 text-lg font-extrabold text-[var(--text)]">
+          <Ban size={20} aria-hidden className="text-[var(--accent)]" /> Sluitingsdagen en vakantie
+        </h4>
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          Op een gesloten dag kan niemand boeken — ook “Eerst vrij” en de assistent slaan die dagen over.
+        </p>
+        <div className="mt-3 grid gap-2">
+          {data.closures
+            .filter((c) => c.endDate >= todayStr())
+            .map((c) => (
+              <div key={c.id} className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3">
+                <p className="text-sm text-[var(--text)]">
+                  <strong>
+                    Gesloten van {dayChipLabel(c.startDate, -1)} tot en met {dayChipLabel(c.endDate, -1)}
+                  </strong>
+                  {c.reason ? ` — ${c.reason}` : ""}
+                </p>
+                <button className="rounded-lg p-2 text-red-600 min-h-9" aria-label="Verwijder sluitingsperiode" onClick={() => removeClosure.mutate(c.id)} disabled={removeClosure.isPending}>
+                  <Trash2 size={16} aria-hidden />
+                </button>
+              </div>
+            ))}
+        </div>
+        <div className="mt-3 grid gap-2 rounded-2xl border border-[var(--border)] p-3 sm:grid-cols-3">
+          <input type="date" aria-label="Startdatum van de sluiting" value={closure.start} min={todayStr()} onChange={(e) => setClosure({ ...closure, start: e.target.value })} className={inputCls} />
+          <input type="date" aria-label="Einddatum van de sluiting" value={closure.end} min={closure.start} onChange={(e) => setClosure({ ...closure, end: e.target.value })} className={inputCls} />
+          <input aria-label="Reden (optioneel)" placeholder="Reden, bv. Vakantie" name="reason" maxLength={120} value={closure.reason} onChange={(e) => setClosure({ ...closure, reason: e.target.value })} className={inputCls} />
+        </div>
+        <ErrorText error={addClosure.error ?? removeClosure.error} />
+        <button className={`${ghostBtn} mt-2`} onClick={() => addClosure.mutate()} disabled={addClosure.isPending || !closure.start || !closure.end}>
+          <Ban size={16} aria-hidden /> Sluit deze dagen
+        </button>
+      </section>
+
+      <WaitlistSection auth={auth} />
 
       <section aria-label="Diensten beheren">
         <h4 className="flex items-center gap-2 text-lg font-extrabold text-[var(--text)]">

@@ -16,10 +16,13 @@ import {
   HORIZON_DAYS,
   addDays,
   brusselsDateOf,
+  closureToBlockedSpan,
   dateStrOf,
   firstFreeSlot,
   getTemplate,
   hmOf,
+  nlDateLabel,
+  nlDateTimeLabel,
   parseHm,
   sha256Hex,
   slotsFor,
@@ -178,6 +181,14 @@ async function loadAvailability(
     .where(
       and(inArray(schema.blockedPeriods.businessId, businessIds), gte(schema.blockedPeriods.endsAt, nowMs)),
     );
+  // Sluitingsdagen (vakantie, …): elke gesloten dag wordt één geblokkeerd
+  // tijdvak van 00:00 tot 24:00, zodat slotsFor/firstFreeSlot — en dus
+  // "Eerst vrij", de slotlijsten en de chat — ze automatisch overslaan.
+  const closureRows = await db
+    .select()
+    .from(schema.businessClosures)
+    .where(inArray(schema.businessClosures.businessId, businessIds));
+  const todayStr = dateStrOf(brusselsDateOf(nowMs));
   for (const biz of bizRows) {
     const windowsByWeekday = new Map<
       number,
@@ -202,15 +213,21 @@ async function loadAvailability(
         .map((b) => {
           const svc = serviceRows.find((s) => s.id === b.serviceId);
           return {
+            id: b.id,
             startsAtMs: b.startsAt,
             durationMin: b.durationMin,
             staffId: b.staffId,
             bufferMin: svc?.bufferMin ?? biz.bufferMin,
           };
         }),
-      blocked: blockedRows
-        .filter((b) => b.businessId === biz.id)
-        .map((b) => ({ startsAtMs: b.startsAt, endsAtMs: b.endsAt })),
+      blocked: [
+        ...blockedRows
+          .filter((b) => b.businessId === biz.id)
+          .map((b) => ({ startsAtMs: b.startsAt, endsAtMs: b.endsAt })),
+        ...closureRows
+          .filter((c) => c.businessId === biz.id && c.endDate >= todayStr)
+          .map((c) => closureToBlockedSpan(c.startDate, c.endDate)),
+      ],
     });
   }
   return out;
@@ -391,6 +408,7 @@ const bookingOut = z.object({
   businessName: z.string(),
   businessAddress: z.string(),
   category: z.string(),
+  serviceId: z.number().nullable(),
   serviceLabel: z.string(),
   startsAtMs: z.number(),
   durationMin: z.number(),
@@ -400,6 +418,7 @@ const bookingOut = z.object({
   status: z.enum(["confirmed", "cancelled"]),
   cancelledBy: z.enum(["customer", "business"]).nullable(),
   referenceCode: z.string().nullable(),
+  staffId: z.number().nullable(),
   staffName: z.string(),
   hasReview: z.boolean(),
   noShow: z.boolean(),
@@ -412,6 +431,7 @@ function toBookingOut(row: BookingRow, hasReview = false): z.infer<typeof bookin
     businessName: row.businessName,
     businessAddress: row.businessAddress,
     category: row.category,
+    serviceId: row.serviceId,
     serviceLabel: row.serviceLabel,
     startsAtMs: row.startsAt,
     durationMin: row.durationMin,
@@ -421,6 +441,7 @@ function toBookingOut(row: BookingRow, hasReview = false): z.infer<typeof bookin
     status: row.status,
     cancelledBy: row.cancelledBy,
     referenceCode: row.referenceCode,
+    staffId: row.staffId,
     staffName: row.staffName,
     hasReview,
     noShow: row.noShow,
@@ -583,7 +604,34 @@ interface AiState {
    *  16 uur" -> afterMin 960. Blijft bewaard over beurten heen. */
   afterMin: number | null;
   beforeMin: number | null;
+  /** Beheer-intent: een bestaande boeking annuleren of verzetten. */
+  manage: "cancel" | "reschedule" | null;
+  /** Referentiecode van de te beheren boeking (door de gebruiker opgegeven). */
+  refCode: string | null;
+  /** Telefoonnummer van de te beheren boeking (als er geen code is). */
+  managePhone: string | null;
+  /** Voorgesteld nieuw tijdstip voor verzetten, wacht op "ja" van de gebruiker. */
+  pendingReschedule: {
+    bookingId: number;
+    startsAtMs: number;
+    businessName: string;
+    serviceLabel: string;
+  } | null;
 }
+
+/** Lege chat-status, bv. na een voltooide annulering of verzetting. */
+const freshAiState: AiState = {
+  category: null,
+  templateId: null,
+  timing: null,
+  name: null,
+  afterMin: null,
+  beforeMin: null,
+  manage: null,
+  refCode: null,
+  managePhone: null,
+  pendingReschedule: null,
+};
 
 function applyExactMatch(state: AiState, lastUserText: string): AiState {
   const t = lastUserText.trim().toLowerCase().replace(/[.!?]+$/, "");
@@ -683,6 +731,80 @@ export function formatTimeWindow(state: { afterMin: number | null; beforeMin: nu
   return "";
 }
 
+// --- Chat-beheer: een bestaande boeking annuleren of verzetten ---------------
+
+/** Herkent een beheer-intent in een gebruikersbericht: annuleren of verzetten. */
+export function detectManageIntent(text: string): "cancel" | "reschedule" | null {
+  const lower = text.toLowerCase();
+  if (/\b(annuleer\w*|afzeggen|cancel\w*)\b/.test(lower)) return "cancel";
+  if (/\b(verzet\w*|verplaats\w*)\b/.test(lower)) return "reschedule";
+  if (/\b(verander\w*|wijzig\w*)\b/.test(lower) && /\b(afspraak|boeking|tijd|dag|moment)\b/.test(lower)) {
+    return "reschedule";
+  }
+  return null;
+}
+
+/** Haalt een referentiecode (6 tekens) uit een bericht, of null. Een los
+ *  woord van 6 tekens telt alleen mee als er een cijfer in zit ("morgen"
+ *  is dus geen code); achter "referentiecode" telt elk token van 6 tekens. */
+export function extractRefCode(text: string): string | null {
+  const labelled = text.match(/referentie ?code[:\s]*([A-Za-z0-9]{6})/i);
+  if (labelled?.[1]) return labelled[1].toUpperCase();
+  const m = text.match(/\b(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{6}\b/);
+  return m ? m[0].toUpperCase() : null;
+}
+
+/** Haalt een Belgisch telefoonnummer uit een bericht, of null. */
+export function extractPhone(text: string): string | null {
+  const m = text.match(/(?:\+32|0032|0)[\s.()-]*(\d[\s.()-]*){7,}/);
+  if (!m) return null;
+  const digits = normalizePhone(m[0]);
+  return digits.length >= 9 && digits.length <= 10 ? digits : null;
+}
+
+/** Doel van een verzetting uit één bericht: een datum ("vandaag", "morgen"
+ *  of een weekdag — de eerstvolgende dag met die weekdag) en/of een
+ *  tijdvenster via parseTimeWindow. Alleen dit bericht telt, zodat een
+ *  oude dag uit een eerdere beurt het nieuwe doel niet kan overschrijven. */
+export function targetFromText(
+  text: string,
+  nowMs: number,
+): { onlyDateStr?: string; afterMin: number | null; beforeMin: number | null } {
+  const lower = text.toLowerCase();
+  const today = dateStrOf(brusselsDateOf(nowMs));
+  let onlyDateStr: string | undefined;
+  if (/vandaag/.test(lower)) onlyDateStr = today;
+  else if (/morgen/.test(lower)) onlyDateStr = addDays(today, 1);
+  else {
+    const days = ["zondag", "maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag"];
+    for (let i = 0; i < 7; i++) {
+      if (lower.includes(days[i]!)) {
+        let delta = (i - weekdayOf(today) + 7) % 7;
+        if (delta === 0) delta = 7;
+        onlyDateStr = addDays(today, delta);
+        break;
+      }
+    }
+  }
+  const win = parseTimeWindow(text);
+  let afterMin = win.afterMin;
+  let beforeMin = win.beforeMin;
+  // "morgen 16 uur" / "vrijdag 10:00": een kaal uur direct achter een dag,
+  // zonder "om" ervoor — ook dat is een tijdstip, geen duur.
+  if (afterMin === null && beforeMin === null) {
+    const dayHour = lower.match(
+      new RegExp(
+        `\\b(?:vandaag|morgen|maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag)\\s+(?:om\\s+)?${HOUR_PART}\\s*(?:uur|u\\b)?`,
+      ),
+    );
+    if (dayHour) {
+      const m = hourToMin(dayHour[1], dayHour[2], dayHour[3]);
+      if (m !== null) afterMin = m;
+    }
+  }
+  return { onlyDateStr, afterMin, beforeMin };
+}
+
 function keywordExtract(
   messages: { role: "user" | "assistant"; content: string }[],
   base: AiState,
@@ -771,6 +893,206 @@ function quickRepliesFor(state: AiState): string[] {
   }
   if (!state.timing) return ["Zo snel mogelijk", "Vandaag", "Morgen", "Deze week"];
   return [];
+}
+
+/** Behandelt één beurt van een beheer-gesprek (annuleren of verzetten).
+ *  Geeft het antwoord, eventuele quick replies en de nieuwe chat-status
+ *  terug. Het boeken van een nieuwe afspraak gebeurt hier nooit: deze
+ *  functie draait alleen als state.manage gezet is. */
+async function handleManageChat(
+  db: Db,
+  state: AiState,
+  lastUserText: string,
+): Promise<{ message: string; quickReplies: string[]; state: AiState }> {
+  const nowMs = Date.now();
+
+  // 1. Bevestiging van een voorgesteld verzetmoment ("ja" / "nee").
+  if (state.pendingReschedule) {
+    const t = lastUserText.trim().toLowerCase().replace(/[.!?]+$/, "");
+    const pending = state.pendingReschedule;
+    if (/^(ja|jawel|doe maar|bevestig(en)?|ok[ée]?|graag)\b/.test(t)) {
+      const rows = await db.select().from(schema.bookings).where(eq(schema.bookings.id, pending.bookingId));
+      const booking = rows[0];
+      if (!booking || booking.status !== "confirmed") {
+        return {
+          message: "Die boeking bestaat niet meer of is al geannuleerd.",
+          quickReplies: [],
+          state: freshAiState,
+        };
+      }
+      const { biz, service } = await bookingService(db, booking);
+      try {
+        checkMoveAllowed(biz, booking);
+      } catch (err) {
+        return {
+          message: err instanceof Error ? err.message : "Verzetten is niet gelukt.",
+          quickReplies: [],
+          state: freshAiState,
+        };
+      }
+      // Controleer dat het voorgestelde slot nog steeds vrij is.
+      const availability = await loadAvailability(db, [biz.id], nowMs);
+      const avail = availability.get(biz.id);
+      const staffData = await loadStaffData(db, [biz.id]);
+      const dateStr = dateStrOf(brusselsDateOf(pending.startsAtMs));
+      const data = avail ? bizDataForService(avail, service, staffData) : null;
+      const slot =
+        data && avail
+          ? slotsFor(
+              data,
+              service.durationMin,
+              dateStr,
+              avail.bookings.filter((b) => b.id !== booking.id),
+              avail.blocked,
+              nowMs,
+              booking.staffId ?? undefined,
+            ).find((s) => s.startsAtMs === pending.startsAtMs)
+          : undefined;
+      if (!slot || slot.freeSeats <= 0) {
+        return {
+          message:
+            "Die plek is intussen bezet geraakt. Naar wanneer wil je je afspraak dan verzetten? Bijvoorbeeld: morgen om 16 uur.",
+          quickReplies: [],
+          state: { ...state, pendingReschedule: null },
+        };
+      }
+      const staff =
+        booking.staffId !== null
+          ? { id: booking.staffId, name: booking.staffName }
+          : slot.staffId !== null
+            ? { id: slot.staffId, name: slot.staffName ?? "" }
+            : null;
+      await moveBooking(db, booking, pending.startsAtMs, staff);
+      return {
+        message: `Gelukt — je afspraak bij ${biz.name} staat nu op ${nlDateTimeLabel(pending.startsAtMs)} (${service.label.toLowerCase()}). Je referentiecode blijft ${booking.referenceCode ?? "dezelfde"}.`,
+        quickReplies: [],
+        state: freshAiState,
+      };
+    }
+    if (/^(nee|neen|niet|liever niet)\b/.test(t)) {
+      return {
+        message: "Oké, ik verzet niets. Naar wanneer wil je je afspraak dan verzetten?",
+        quickReplies: [],
+        state: { ...state, pendingReschedule: null },
+      };
+    }
+    // Geen ja/nee: de gebruiker geeft een nieuw doel — val door met een
+    // gewiste pending, zodat stap 4 hieronder dat doel opzoekt.
+    state = { ...state, pendingReschedule: null };
+  }
+
+  // 2. Boeking opzoeken via referentiecode of telefoonnummer.
+  let booking: BookingRow | null = null;
+  if (state.refCode) {
+    const rows = await db
+      .select()
+      .from(schema.bookings)
+      .where(eq(schema.bookings.referenceCode, state.refCode));
+    const row = rows[0];
+    if (!row) {
+      return {
+        message: `Ik vind geen boeking met referentiecode ${state.refCode}. Controleer de code in je bevestiging, of geef het telefoonnummer waarmee je boekte.`,
+        quickReplies: [],
+        state: { ...state, refCode: null },
+      };
+    }
+    if (row.status !== "confirmed") {
+      return { message: "Deze boeking is al geannuleerd.", quickReplies: [], state: freshAiState };
+    }
+    booking = row;
+  } else if (state.managePhone) {
+    const rows = await db
+      .select()
+      .from(schema.bookings)
+      .where(eq(schema.bookings.customerPhone, state.managePhone))
+      .orderBy(asc(schema.bookings.startsAt));
+    const upcoming = rows.filter((r) => r.status === "confirmed" && r.startsAt >= nowMs);
+    if (upcoming.length === 0) {
+      return {
+        message:
+          "Ik vind geen komende boeking op dit telefoonnummer. Controleer het nummer, of geef je referentiecode.",
+        quickReplies: [],
+        state: { ...state, managePhone: null },
+      };
+    }
+    booking = upcoming[0]!;
+  } else {
+    return {
+      message:
+        "Wat is de referentiecode van je boeking? Die vind je in je bevestiging. Of geef het telefoonnummer waarmee je boekte.",
+      quickReplies: [],
+      state,
+    };
+  }
+
+  // 3. Annuleren (met dezelfde 24-uursregel als de knop in "Mijn boekingen").
+  if (state.manage === "cancel") {
+    const biz = await requireBusiness(db, booking.businessId);
+    if (nowMs > booking.startsAt - biz.cancelHours * 3600_000) {
+      return {
+        message: `Annuleren kan tot ${biz.cancelHours} uur vooraf. Je boeking is te dichtbij om nog gratis te annuleren — neem contact op met de zaak.`,
+        quickReplies: [],
+        state: freshAiState,
+      };
+    }
+    await db
+      .update(schema.bookings)
+      .set({ status: "cancelled", cancelledBy: "customer" })
+      .where(eq(schema.bookings.id, booking.id));
+    return {
+      message: `Je boeking bij ${biz.name} op ${nlDateTimeLabel(booking.startsAt)} (${booking.serviceLabel.toLowerCase()}) is geannuleerd.`,
+      quickReplies: [],
+      state: freshAiState,
+    };
+  }
+
+  // 4. Verzetten: doel uit dit bericht, eerste vrije slot voorstellen.
+  const { biz, service } = await bookingService(db, booking);
+  try {
+    checkMoveAllowed(biz, booking);
+  } catch (err) {
+    return {
+      message: err instanceof Error ? err.message : "Verzetten is niet gelukt.",
+      quickReplies: [],
+      state: freshAiState,
+    };
+  }
+  const target = targetFromText(lastUserText, nowMs);
+  if (!target.onlyDateStr && target.afterMin === null && target.beforeMin === null) {
+    return {
+      message:
+        "Naar wanneer wil je je afspraak verzetten? Bijvoorbeeld: morgen om 16 uur, of vrijdag in de voormiddag.",
+      quickReplies: [],
+      state,
+    };
+  }
+  const slot = await firstSlotForBooking(db, booking, service, nowMs, target.onlyDateStr, {
+    afterMin: target.afterMin,
+    beforeMin: target.beforeMin,
+  });
+  if (!slot) {
+    const whenText = target.onlyDateStr
+      ? `op ${nlDateLabel(target.onlyDateStr)}`
+      : "de komende twee weken";
+    return {
+      message: `Er is ${whenText} helaas geen vrije plek voor ${service.label.toLowerCase()}${formatTimeWindow({ afterMin: target.afterMin, beforeMin: target.beforeMin })}. Wil je een ander moment proberen?`,
+      quickReplies: [],
+      state,
+    };
+  }
+  return {
+    message: `Ik heb een vrije plek gevonden: ${biz.name} op ${nlDateTimeLabel(slot.startsAtMs)} voor ${service.label.toLowerCase()}. Zal ik je boeking daarnaar verzetten? Antwoord met "ja" om te bevestigen.`,
+    quickReplies: ["Ja", "Nee"],
+    state: {
+      ...state,
+      pendingReschedule: {
+        bookingId: booking.id,
+        startsAtMs: slot.startsAtMs,
+        businessName: biz.name,
+        serviceLabel: service.label,
+      },
+    },
+  };
 }
 
 // --- Actions ------------------------------------------------------------------
@@ -1146,6 +1468,286 @@ async function cancelMyBooking(db: Db, rawArgs: unknown): Promise<z.infer<typeof
   return { ok: true as const };
 }
 
+// --- Afspraak verzetten ----------------------------------------------------------
+
+/** Zoekt een bevestigde boeking via referentiecode, of via id + telefoon. */
+async function findBookingForCustomer(
+  db: Db,
+  args: { referenceCode?: string; bookingId?: number; phone?: string },
+): Promise<BookingRow> {
+  let row: BookingRow | undefined;
+  if (args.referenceCode) {
+    const rows = await db
+      .select()
+      .from(schema.bookings)
+      .where(eq(schema.bookings.referenceCode, args.referenceCode.toUpperCase()));
+    row = rows[0];
+    if (!row) throw new Error("Boeking niet gevonden met deze referentiecode.");
+  } else if (args.bookingId !== undefined && args.phone) {
+    const rows = await db.select().from(schema.bookings).where(eq(schema.bookings.id, args.bookingId));
+    row = rows[0];
+    if (!row || row.customerPhone !== normalizePhone(args.phone)) {
+      throw new Error("Boeking niet gevonden voor dit telefoonnummer.");
+    }
+  } else {
+    throw new Error("Geef je referentiecode of telefoonnummer op.");
+  }
+  if (row.status !== "confirmed") throw new Error("Deze boeking is al geannuleerd.");
+  return row;
+}
+
+/** Laadt de zaak + dienst van een boeking, of gooit een Nederlandse fout. */
+async function bookingService(db: Db, booking: BookingRow): Promise<{ biz: BusinessRow; service: ServiceRow }> {
+  const biz = await requireBusiness(db, booking.businessId);
+  if (booking.serviceId === null) throw new Error("Deze boeking heeft geen dienst meer om te verzetten.");
+  const svcRows = await db.select().from(schema.services).where(eq(schema.services.id, booking.serviceId));
+  const service = svcRows[0];
+  if (!service || service.businessId !== biz.id || !service.active) {
+    throw new Error("De dienst van deze boeking bestaat niet meer bij deze zaak.");
+  }
+  return { biz, service };
+}
+
+/** Dezelfde 24-uursregel als bij annuleren: te laat verzetten mag niet. */
+function checkMoveAllowed(biz: BusinessRow, booking: BookingRow): void {
+  if (Date.now() > booking.startsAt - biz.cancelHours * 3600_000) {
+    throw new Error(`Verzetten kan tot ${biz.cancelHours} uur vooraf. Neem contact op met de zaak.`);
+  }
+}
+
+/** Verplaatst een boeking naar een nieuw tijdstip. De referentiecode blijft
+ *  dezelfde; het oude slot wordt daardoor meteen weer vrij. */
+async function moveBooking(
+  db: Db,
+  booking: BookingRow,
+  startsAtMs: number,
+  staff: { id: number; name: string } | null,
+): Promise<BookingRow> {
+  const updated = await db
+    .update(schema.bookings)
+    .set({ startsAt: startsAtMs, staffId: staff?.id ?? null, staffName: staff?.name ?? "" })
+    .where(eq(schema.bookings.id, booking.id))
+    .returning();
+  const row = updated[0];
+  if (!row) throw new Error("Verzetten is niet gelukt. Probeer het opnieuw.");
+  return row;
+}
+
+/** Eerste vrije slot voor de zaak + dienst van een boeking, exclusief de
+ *  boeking zelf (zodat het oude slot het nieuwe niet blokkeert). Houdt
+ *  rekening met pauzes, buffers, medewerkers, blokkades en sluitingsdagen.
+ *  Had de boeking een vaste medewerker, dan geldt die ook voor het nieuwe
+ *  slot. */
+async function firstSlotForBooking(
+  db: Db,
+  booking: BookingRow,
+  service: ServiceRow,
+  nowMs: number,
+  onlyDateStr?: string,
+  timeWindow?: TimeWindow,
+): Promise<{ startsAtMs: number; staffId: number | null; staffName: string | null } | null> {
+  const availability = await loadAvailability(db, [booking.businessId], nowMs);
+  const avail = availability.get(booking.businessId);
+  if (!avail) return null;
+  const staffData = await loadStaffData(db, [booking.businessId]);
+  const data = bizDataForService(avail, service, staffData);
+  const bookings = avail.bookings.filter((b) => b.id !== booking.id);
+  const slot = firstFreeSlot(
+    data,
+    service.durationMin,
+    bookings,
+    avail.blocked,
+    nowMs,
+    onlyDateStr,
+    booking.staffId ?? undefined,
+    timeWindow,
+  );
+  return slot ? { startsAtMs: slot.startsAtMs, staffId: slot.staffId, staffName: slot.staffName } : null;
+}
+
+const rescheduleBookingRequest = z.object({
+  referenceCode: z.string().trim().min(1).max(20).optional(),
+  bookingId: z.number().int().positive().optional(),
+  phone: z.string().trim().min(6).max(24).optional(),
+  startsAtMs: z.number().int().positive(),
+});
+
+async function rescheduleBooking(db: Db, rawArgs: unknown) {
+  const args = rescheduleBookingRequest.parse(rawArgs);
+  const booking = await findBookingForCustomer(db, args);
+  const { biz, service } = await bookingService(db, booking);
+  checkMoveAllowed(biz, booking);
+  const nowMs = Date.now();
+  const dateStr = dateStrOf(brusselsDateOf(args.startsAtMs));
+  const today = dateStrOf(brusselsDateOf(nowMs));
+  if (args.startsAtMs <= nowMs || dateStr < today || dateStr > addDays(today, HORIZON_DAYS - 1)) {
+    throw new Error("Kies een tijdstip in de toekomst, binnen de komende twee weken.");
+  }
+  const availability = await loadAvailability(db, [biz.id], nowMs);
+  const avail = availability.get(biz.id);
+  if (!avail) throw new Error("Zaak niet gevonden.");
+  const staffData = await loadStaffData(db, [biz.id]);
+  const data = bizDataForService(avail, service, staffData);
+  const bookings = avail.bookings.filter((b) => b.id !== booking.id);
+  const slot = slotsFor(
+    data,
+    service.durationMin,
+    dateStr,
+    bookings,
+    avail.blocked,
+    nowMs,
+    booking.staffId ?? undefined,
+  ).find((s) => s.startsAtMs === args.startsAtMs);
+  if (!slot) throw new Error("Dat tijdstip bestaat niet (meer). Kies een ander moment.");
+  if (slot.freeSeats <= 0) throw new Error("Dat tijdstip is niet (meer) vrij. Kies een ander moment.");
+  const staff =
+    booking.staffId !== null
+      ? { id: booking.staffId, name: booking.staffName }
+      : slot.staffId !== null
+        ? { id: slot.staffId, name: slot.staffName ?? "" }
+        : null;
+  const moved = await moveBooking(db, booking, args.startsAtMs, staff);
+  const reviewed = await reviewedBookingIds(db, [moved.id]);
+  return { booking: toBookingOut(moved, reviewed.has(moved.id)) };
+}
+
+// --- Wachtlijst -------------------------------------------------------------------
+
+const waitlistOut = z.object({
+  id: z.number(),
+  businessId: z.number(),
+  serviceId: z.number(),
+  serviceLabel: z.string(),
+  date: z.string().nullable(),
+  afterMin: z.number().nullable(),
+  beforeMin: z.number().nullable(),
+  customerName: z.string(),
+  customerPhone: z.string(),
+  createdAtMs: z.number(),
+  /** Eerste vrije slot dat past bij dit wachtlijst-item (ms), of null als
+   *  er nu geen plek vrij is. */
+  freeSlotMs: z.number().nullable(),
+});
+
+type WaitlistRow = typeof schema.waitlist.$inferSelect;
+
+function toWaitlistOut(row: WaitlistRow, serviceLabel: string, freeSlotMs: number | null): z.infer<typeof waitlistOut> {
+  return {
+    id: row.id,
+    businessId: row.businessId,
+    serviceId: row.serviceId,
+    serviceLabel,
+    date: row.date,
+    afterMin: row.afterMin,
+    beforeMin: row.beforeMin,
+    customerName: row.customerName,
+    customerPhone: row.customerPhone,
+    createdAtMs: row.createdAt,
+    freeSlotMs,
+  };
+}
+
+/** Eerste vrije slot dat past bij een wachtlijst-item (dienst + datum +
+ *  tijdvenster), of null. */
+async function waitlistFreeSlotMs(db: Db, row: WaitlistRow, nowMs: number): Promise<number | null> {
+  const svcRows = await db.select().from(schema.services).where(eq(schema.services.id, row.serviceId));
+  const svc = svcRows[0];
+  if (!svc || svc.businessId !== row.businessId || !svc.active) return null;
+  const availability = await loadAvailability(db, [row.businessId], nowMs);
+  const avail = availability.get(row.businessId);
+  if (!avail) return null;
+  const staffData = await loadStaffData(db, [row.businessId]);
+  const data = bizDataForService(avail, svc, staffData);
+  const slot = firstFreeSlot(
+    data,
+    svc.durationMin,
+    avail.bookings,
+    avail.blocked,
+    nowMs,
+    row.date ?? undefined,
+    undefined,
+    { afterMin: row.afterMin, beforeMin: row.beforeMin },
+  );
+  return slot?.startsAtMs ?? null;
+}
+
+const addWaitlistEntryRequest = z.object({
+  businessId: z.number().int().positive(),
+  serviceId: z.number().int().positive(),
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  afterMin: z.number().int().min(0).max(1439).optional(),
+  beforeMin: z.number().int().min(0).max(1439).optional(),
+  name: z.string().trim().min(1).max(80),
+  phone: z.string().trim().min(6).max(24),
+});
+
+async function addWaitlistEntry(db: Db, rawArgs: unknown) {
+  const args = addWaitlistEntryRequest.parse(rawArgs);
+  const biz = await requireBusiness(db, args.businessId);
+  if (biz.status !== "actief") throw new Error("Deze zaak neemt momenteel geen boekingen aan.");
+  const svcRows = await db.select().from(schema.services).where(eq(schema.services.id, args.serviceId));
+  const svc = svcRows[0];
+  if (!svc || svc.businessId !== biz.id || !svc.active) throw new Error("Onbekende dienst bij deze zaak.");
+  if (args.afterMin !== undefined && args.beforeMin !== undefined && args.beforeMin <= args.afterMin) {
+    throw new Error("Het einde van het tijdvenster moet na het begin liggen.");
+  }
+  if (args.date !== undefined) {
+    const today = dateStrOf(brusselsDateOf(Date.now()));
+    if (args.date < today || args.date > addDays(today, HORIZON_DAYS - 1)) {
+      throw new Error("Kies een datum binnen de komende twee weken.");
+    }
+  }
+  const inserted = await db
+    .insert(schema.waitlist)
+    .values({
+      businessId: biz.id,
+      serviceId: svc.id,
+      date: args.date ?? null,
+      afterMin: args.afterMin ?? null,
+      beforeMin: args.beforeMin ?? null,
+      customerName: args.name,
+      customerPhone: normalizePhone(args.phone),
+    })
+    .returning();
+  const row = inserted[0];
+  if (!row) throw new Error("Op de wachtlijst zetten is niet gelukt. Probeer het opnieuw.");
+  const freeSlotMs = await waitlistFreeSlotMs(db, row, Date.now());
+  return { entry: toWaitlistOut(row, svc.label, freeSlotMs) };
+}
+
+const listWaitlistRequest = z.object({ ...authFields });
+
+async function listWaitlist(db: Db, rawArgs: unknown) {
+  const args = listWaitlistRequest.parse(rawArgs);
+  const biz = await authBusiness(db, args.businessId, args.accessCode);
+  const rows = await db
+    .select()
+    .from(schema.waitlist)
+    .where(eq(schema.waitlist.businessId, biz.id))
+    .orderBy(asc(schema.waitlist.createdAt));
+  const svcRows = await db.select().from(schema.services).where(eq(schema.services.businessId, biz.id));
+  const labelById = new Map(svcRows.map((s) => [s.id, s.label]));
+  const nowMs = Date.now();
+  const entries: z.infer<typeof waitlistOut>[] = [];
+  for (const row of rows) {
+    const freeSlotMs = await waitlistFreeSlotMs(db, row, nowMs);
+    entries.push(toWaitlistOut(row, labelById.get(row.serviceId) ?? "Dienst", freeSlotMs));
+  }
+  return { entries };
+}
+
+const removeWaitlistEntryRequest = z.object({ ...authFields, waitlistId: z.number().int().positive() });
+
+async function removeWaitlistEntry(db: Db, rawArgs: unknown): Promise<z.infer<typeof okResponse>> {
+  const args = removeWaitlistEntryRequest.parse(rawArgs);
+  const biz = await authBusiness(db, args.businessId, args.accessCode);
+  const rows = await db.select().from(schema.waitlist).where(eq(schema.waitlist.id, args.waitlistId));
+  const row = rows[0];
+  if (!row || row.businessId !== biz.id) throw new Error("Wachtlijst-item niet gevonden.");
+  await db.delete(schema.waitlist).where(eq(schema.waitlist.id, row.id));
+  return { ok: true as const };
+}
+
 const addReviewRequest = z.object({
   referenceCode: z.string().trim().min(1).max(20),
   rating: z.number().int().min(1).max(5),
@@ -1225,6 +1827,18 @@ const aiChatRequest = z.object({
       name: z.string().max(80).nullable().optional(),
       afterMin: z.number().int().min(0).max(1439).nullable().optional(),
       beforeMin: z.number().int().min(0).max(1439).nullable().optional(),
+      manage: z.enum(["cancel", "reschedule"]).nullable().optional(),
+      refCode: z.string().max(20).nullable().optional(),
+      managePhone: z.string().max(24).nullable().optional(),
+      pendingReschedule: z
+        .object({
+          bookingId: z.number().int().positive(),
+          startsAtMs: z.number().int().positive(),
+          businessName: z.string(),
+          serviceLabel: z.string(),
+        })
+        .nullable()
+        .optional(),
     })
     .optional(),
 });
@@ -1238,6 +1852,10 @@ async function aiChat(db: Db, rawArgs: unknown) {
     name: args.state?.name ?? null,
     afterMin: args.state?.afterMin ?? null,
     beforeMin: args.state?.beforeMin ?? null,
+    manage: args.state?.manage ?? null,
+    refCode: args.state?.refCode ?? null,
+    managePhone: args.state?.managePhone ?? null,
+    pendingReschedule: args.state?.pendingReschedule ?? null,
   };
   // Deterministische extractie (geen LLM in de standalone-versie).
   state = keywordExtract(args.messages, state);
@@ -1258,6 +1876,23 @@ async function aiChat(db: Db, rawArgs: unknown) {
     }
   }
 
+  // Beheer-intent ("annuleer mijn boeking", "verzet mijn afspraak naar
+  // morgen 16 uur") uit het laatste bericht. Een nieuwe intent wist een
+  // eventueel lopend beheer-verzoek. Identificatie (referentiecode of
+  // telefoonnummer) wordt uit hetzelfde bericht gehaald.
+  if (lastUser) {
+    const intent = detectManageIntent(lastUser.content);
+    if (intent && intent !== state.manage) {
+      state = { ...state, manage: intent, pendingReschedule: null, timing: null, afterMin: null, beforeMin: null };
+    }
+    if (state.manage) {
+      const code = extractRefCode(lastUser.content);
+      if (code) state = { ...state, refCode: code };
+      const phone = extractPhone(lastUser.content);
+      if (phone) state = { ...state, managePhone: phone };
+    }
+  }
+
   let proposal: {
     businessId: number;
     businessName: string;
@@ -1270,6 +1905,16 @@ async function aiChat(db: Db, rawArgs: unknown) {
   } | null = null;
   let noAvailability = false;
   let assistantMessage = "";
+  let manageQuickReplies: string[] = [];
+
+  // Beheer van een bestaande boeking gaat vóór het boeken van een nieuwe:
+  // "annuleer mijn boeking" mag nooit een nieuw voorstel opleveren.
+  if (state.manage && lastUser) {
+    const handled = await handleManageChat(db, state, lastUser.content);
+    assistantMessage = handled.message;
+    manageQuickReplies = handled.quickReplies;
+    state = handled.state;
+  }
 
   // Een tijdvenster zonder expliciete timing ("ik kan elke dag na 16 uur")
   // betekent: zo snel mogelijk binnen dat venster. De timing zelf wordt
@@ -1277,7 +1922,7 @@ async function aiChat(db: Db, rawArgs: unknown) {
   const effectiveTiming: TimingPref | null =
     state.timing ?? (state.afterMin != null || state.beforeMin != null ? "asap" : null);
 
-  if (state.category && state.templateId && effectiveTiming) {
+  if (!state.manage && state.category && state.templateId && effectiveTiming) {
     const template = getTemplate(state.category, state.templateId);
     if (template) {
       const nowMs = Date.now();
@@ -1315,7 +1960,7 @@ async function aiChat(db: Db, rawArgs: unknown) {
 
   return {
     assistantMessage,
-    quickReplies: proposal ? [] : quickRepliesFor(state),
+    quickReplies: proposal ? [] : state.manage ? manageQuickReplies : quickRepliesFor(state),
     state,
     proposal,
     noAvailability,
@@ -1438,6 +2083,11 @@ async function getBusinessDashboard(db: Db, rawArgs: unknown) {
     .from(schema.blockedPeriods)
     .where(eq(schema.blockedPeriods.businessId, biz.id))
     .orderBy(asc(schema.blockedPeriods.startsAt));
+  const closureRows = await db
+    .select()
+    .from(schema.businessClosures)
+    .where(eq(schema.businessClosures.businessId, biz.id))
+    .orderBy(asc(schema.businessClosures.startDate));
   const bookingRows = await db
     .select()
     .from(schema.bookings)
@@ -1472,6 +2122,12 @@ async function getBusinessDashboard(db: Db, rawArgs: unknown) {
       startsAtMs: b.startsAt,
       endsAtMs: b.endsAt,
       reason: b.reason,
+    })),
+    closures: closureRows.map((c) => ({
+      id: c.id,
+      startDate: c.startDate,
+      endDate: c.endDate,
+      reason: c.reason,
     })),
     bookings: bookingRows.map((b) => toBookingOut(b, reviewed.has(b.id))),
     staff: (staffData.staffByBusiness.get(biz.id) ?? []).map(toStaffOut),
@@ -1662,6 +2318,52 @@ async function removeBlockedPeriod(db: Db, rawArgs: unknown): Promise<z.infer<ty
   const row = rows[0];
   if (!row || row.businessId !== biz.id) throw new Error("Geblokkeerde periode niet gevonden.");
   await db.delete(schema.blockedPeriods).where(eq(schema.blockedPeriods.id, row.id));
+  return { ok: true as const };
+}
+
+// --- Sluitingsdagen (vakantie, …) ---------------------------------------------------
+
+const addBusinessClosureRequest = z.object({
+  ...authFields,
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  reason: z.string().trim().max(120).optional(),
+});
+
+async function addBusinessClosure(db: Db, rawArgs: unknown) {
+  const args = addBusinessClosureRequest.parse(rawArgs);
+  const biz = await authBusiness(db, args.businessId, args.accessCode);
+  if (args.endDate < args.startDate) {
+    throw new Error("De einddatum moet op of na de startdatum liggen.");
+  }
+  const today = dateStrOf(brusselsDateOf(Date.now()));
+  if (args.endDate < today) throw new Error("De sluitingsperiode ligt in het verleden.");
+  const inserted = await db
+    .insert(schema.businessClosures)
+    .values({
+      businessId: biz.id,
+      startDate: args.startDate,
+      endDate: args.endDate,
+      reason: args.reason ?? "",
+    })
+    .returning();
+  const row = inserted[0];
+  if (!row) throw new Error("Sluitingsdag toevoegen is niet gelukt.");
+  return { closure: { id: row.id, startDate: row.startDate, endDate: row.endDate, reason: row.reason } };
+}
+
+const removeBusinessClosureRequest = z.object({ ...authFields, closureId: z.number().int().positive() });
+
+async function removeBusinessClosure(db: Db, rawArgs: unknown): Promise<z.infer<typeof okResponse>> {
+  const args = removeBusinessClosureRequest.parse(rawArgs);
+  const biz = await authBusiness(db, args.businessId, args.accessCode);
+  const rows = await db
+    .select()
+    .from(schema.businessClosures)
+    .where(eq(schema.businessClosures.id, args.closureId));
+  const row = rows[0];
+  if (!row || row.businessId !== biz.id) throw new Error("Sluitingsperiode niet gevonden.");
+  await db.delete(schema.businessClosures).where(eq(schema.businessClosures.id, row.id));
   return { ok: true as const };
 }
 
@@ -1980,6 +2682,10 @@ export const Actions = {
   myBookings,
   getBookingByRef,
   cancelMyBooking,
+  rescheduleBooking,
+  addWaitlistEntry,
+  listWaitlist,
+  removeWaitlistEntry,
   addReview,
   listReviews,
   aiChat,
@@ -1993,6 +2699,8 @@ export const Actions = {
   deleteService,
   addBlockedPeriod,
   removeBlockedPeriod,
+  addBusinessClosure,
+  removeBusinessClosure,
   cancelBusinessBooking,
   addStaff,
   updateStaff,
