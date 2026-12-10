@@ -82,12 +82,35 @@ export const WEEKDAYS = ["Zondag", "Maandag", "Dinsdag", "Woensdag", "Donderdag"
 export const DAY_ORDER = [1, 2, 3, 4, 5, 6, 0];
 
 export const inputCls =
-  "w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-base text-[var(--text)] outline-none focus:border-[var(--accent)]";
-export const labelCls = "block text-sm font-semibold text-[var(--text)] mb-1";
+  "w-full rounded-control border border-border bg-surface px-3 py-2.5 text-base text-text outline-none transition focus:border-accent focus:ring-2 focus:ring-accent/20";
+export const labelCls = "mb-1 block text-sm font-semibold text-text";
 export const primaryBtn =
-  "inline-flex items-center justify-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-3 font-semibold text-[var(--on-accent)] disabled:opacity-50 min-h-11";
+  "inline-flex items-center justify-center gap-2 rounded-control bg-accent px-4 py-3 font-semibold text-on-accent shadow-sm transition hover:bg-accent-hover active:scale-[0.98] disabled:opacity-50 min-h-11";
 export const ghostBtn =
-  "inline-flex items-center justify-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 font-semibold text-[var(--text)] disabled:opacity-50 min-h-11";
+  "inline-flex items-center justify-center gap-2 rounded-control border border-border bg-surface px-4 py-2.5 font-semibold text-text shadow-sm transition hover:bg-accent-soft active:scale-[0.98] disabled:opacity-50 min-h-11";
+
+// --- Gedeelde kaart- en titelstijlen (redesign) ---------------------------------
+// Eén plek voor de terugkerende patronen, zodat finder, bedrijfspagina,
+// dashboard, chat en bevestigingsscherm er hetzelfde uitzien.
+
+/** Hoofdkaart: afgerond, dunne rand, zachte schaduw, ruime padding. */
+export const cardCls = "rounded-card border border-border bg-surface p-5 shadow-card sm:p-6";
+/** Binnenpaneel: kleiner dan een kaart, zonder schaduw. */
+export const panelCls = "rounded-panel border border-border bg-surface p-4";
+/** Titel van een klantsectie (finder, “Vandaag nog vrij”, “Mijn boekingen”). */
+export const sectionTitleCls = "text-xl font-extrabold tracking-tight text-text";
+/** Ondertitel onder een sectietitel. */
+export const sectionSubCls = "text-sm text-dim";
+/** Titel van een dashboardsectie, met icoon ervoor. */
+export const dashTitleCls = "flex items-center gap-2 text-lg font-extrabold text-text";
+/** Klein label boven een titel of kaart (“Eerst vrij”, “Vandaag”). */
+export const eyebrowCls = "text-xs font-bold uppercase tracking-wide text-accent";
+/** Gevaar-knop (annuleren, verwijderen, stoppen): omlijnd rood, nooit
+ *  gevuld — zo blijft de tekst leesbaar in lichte én donkere modus. */
+export const dangerBtnCls =
+  "inline-flex items-center justify-center gap-2 rounded-control border border-danger-border bg-danger-bg px-3 py-2 text-sm font-semibold text-danger disabled:opacity-50 min-h-9";
+/** Kleine tekstknop in gevaar-kleur (bijv. “Logo verwijderen”). */
+export const dangerTextCls = "text-sm font-semibold text-danger";
 
 // --- Omzetten van een Brusselse datum + tijd naar epoch-ms -----------------------
 
@@ -179,4 +202,220 @@ export function downloadIcs(b: IcsBooking): void {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// --- Eigen boekingslink per zaak ------------------------------------------------
+
+/** Deelbare boekingslink van een zaak: opent haar bedrijfspagina
+ *  rechtstreeks (`/?zaak=<slug>`). De slug is stabiel en leesbaar, de
+ *  app leest de parameter bij het opstarten en opent de zaak. */
+export function bookingLinkFor(origin: string, slug: string): string {
+  return `${origin.replace(/\/$/, "")}/?zaak=${encodeURIComponent(slug)}`;
+}
+
+/** Leest de `zaak`-parameter uit de URL (eigen boekingslink), of null. */
+export function bookingSlugFromUrl(): string | null {
+  try {
+    const slug = new URLSearchParams(window.location.search).get("zaak");
+    return slug && slug.trim().length > 0 ? slug.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Routebeschrijving naar een zaak (Google Maps, rijden). Null als er
+ *  geen bruikbaar adres is: liever geen link dan een kapotte link. */
+export function routeUrlFor(address: string, postcode?: string | null, city?: string | null): string | null {
+  const addr = address.trim();
+  if (!addr) return null;
+  const parts = [addr, postcode?.trim(), city?.trim()].filter((p) => p);
+  return `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(parts.join(", "))}`;
+}
+
+// --- Vaste voorkeuren van de klant (batch 7, localStorage) --------------------
+
+/** Vaste voorkeuren van de klant: opgeslagen in de browser, zonder
+ *  account. Bij een nieuwe boeking worden ze automatisch als
+ *  standaardkeuze ingevuld, op de bedrijfspagina en in de chat. De
+ *  klant kan ze wijzigen of wissen. */
+export interface CustomerPreferences {
+  businessId: number | null;
+  staffId: number | null;
+  /** Voornaam van de voorkeursmedewerker (zoals de chat die gebruikt). */
+  staffName: string | null;
+  category: "kapper" | "restaurant" | "schoonheid" | null;
+  templateId: string | null;
+  templateLabel: string | null;
+}
+
+const PREFERENCES_KEY = "boekingsapp-voorkeuren";
+
+export function loadCustomerPreferences(): CustomerPreferences | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(PREFERENCES_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    const p = parsed as Record<string, unknown>;
+    const category = p.category;
+    const validCategory =
+      category === "kapper" || category === "restaurant" || category === "schoonheid" ? category : null;
+    return {
+      businessId: typeof p.businessId === "number" ? p.businessId : null,
+      staffId: typeof p.staffId === "number" ? p.staffId : null,
+      staffName: typeof p.staffName === "string" ? p.staffName : null,
+      category: validCategory,
+      templateId: typeof p.templateId === "string" ? p.templateId : null,
+      templateLabel: typeof p.templateLabel === "string" ? p.templateLabel : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveCustomerPreferences(prefs: CustomerPreferences): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    localStorage.setItem(PREFERENCES_KEY, JSON.stringify(prefs));
+  } catch {
+    // Opslag niet beschikbaar (bv. privemodus): voorkeuren werken dan niet.
+  }
+}
+
+export function clearCustomerPreferences(): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    localStorage.removeItem(PREFERENCES_KEY);
+  } catch {
+    // Opslag niet beschikbaar.
+  }
+}
+
+/** Voorkeuren in de vorm die de chat meeneemt (alleen behandeling en
+ *  medewerker; de categorie kiest de klant zelf in het gesprek). */
+export function toChatPreferences(prefs: CustomerPreferences | null): {
+  staffNameHint: string | null;
+  templateId: string | null;
+  category: "kapper" | "restaurant" | "schoonheid" | null;
+} {
+  if (!prefs) return { staffNameHint: null, templateId: null, category: null };
+  return { staffNameHint: prefs.staffName, templateId: prefs.templateId, category: prefs.category };
+}
+
+// --- Favoriete zaken (localStorage, geen account nodig) -------------------------
+
+const FAVORITES_KEY = "boekingsapp-favorieten";
+
+export function loadFavoriteIds(): number[] {
+  try {
+    const raw = localStorage.getItem(FAVORITES_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+  } catch {
+    return [];
+  }
+}
+
+/** Schakelt een favoriet aan/uit en geeft de nieuwe lijst terug. */
+export function toggleFavoriteId(id: number): number[] {
+  const current = loadFavoriteIds();
+  const next = current.includes(id) ? current.filter((v) => v !== id) : [...current, id];
+  try {
+    localStorage.setItem(FAVORITES_KEY, JSON.stringify(next));
+  } catch {
+    /* opslag niet beschikbaar */
+  }
+  return next;
+}
+
+/** Favorieten eerst, binnen elke groep de bestaande volgorde behouden. */
+export function sortFavoritesFirst<T extends { id: number }>(list: T[], favoriteIds: number[]): T[] {
+  const fav = new Set(favoriteIds);
+  return [...list].sort((a, b) => Number(fav.has(b.id)) - Number(fav.has(a.id)));
+}
+
+// --- CSV download ---------------------------------------------------------------
+
+export function downloadCsv(filename: string, csv: string): void {
+  // BOM vooraan, zodat Excel de Nederlandse tekens goed toont.
+  const blob = new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// --- Kortingsacties (zelfde regels als de server) --------------------------------
+
+export interface PromotionView {
+  serviceId: number | null;
+  weekday: number | null;
+  startDate: string;
+  endDate: string;
+  percent: number;
+}
+
+export function weekdayOfDateStr(dateStr: string): number {
+  const [y = 1970, mo = 1, d = 1] = dateStr.split("-").map(Number);
+  return new Date(Date.UTC(y, mo - 1, d)).getUTCDay();
+}
+
+/** Zelfde regels als de server: binnen de periode, juiste dienst (of alle
+ *  diensten) en juiste weekdag (of elke dag). */
+export function promoAppliesTo(promo: PromotionView, serviceId: number, dateStr: string): boolean {
+  if (dateStr < promo.startDate || dateStr > promo.endDate) return false;
+  if (promo.serviceId !== null && promo.serviceId !== serviceId) return false;
+  if (promo.weekday !== null && weekdayOfDateStr(dateStr) !== promo.weekday) return false;
+  return true;
+}
+
+/** Prijs na korting op een datum; hoogste percentage wint, kortingen
+ *  stapelen niet. */
+export function discountedPriceCentsClient(
+  priceCents: number | null,
+  promos: PromotionView[],
+  serviceId: number,
+  dateStr: string,
+): number | null {
+  if (priceCents === null) return null;
+  let best = 0;
+  for (const p of promos) {
+    if (promoAppliesTo(p, serviceId, dateStr) && p.percent > best) best = p.percent;
+  }
+  if (best <= 0) return priceCents;
+  return Math.max(0, Math.round((priceCents * (100 - best)) / 100));
+}
+
+/** Geeft de leesbare tekstkleur op een accentkleur terug: wit op een
+ *  donkere kleur, bijna-zwart op een lichte kleur. Zo blijft de pagina
+ *  leesbaar wat de zaak ook kiest (de kleur zelf wordt op de server
+ *  gevalideerd als #RRGGBB). */
+export function accentTextColor(hex: string): string {
+  const m = /^#([0-9a-fA-F]{6})$/.exec(hex.trim());
+  if (!m) return "#ffffff";
+  const r = parseInt(m[1]!.slice(0, 2), 16);
+  const g = parseInt(m[1]!.slice(2, 4), 16);
+  const b = parseInt(m[1]!.slice(4, 6), 16);
+  // Relatieve luminantie (WCAG): onder 0,45 is de kleur donker genoeg
+  // voor witte tekst.
+  const luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+  return luminance < 0.45 ? "#ffffff" : "#1a1a1a";
+}
+
+/** Leest een bestand (logo of foto) als data-URI in, zodat het als
+ *  tekst in de database bewaard kan worden (geen binaire bestanden). */
+export function readFileAsDataUri(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as string);
+    reader.onerror = () => reject(new Error("Bestand kon niet gelezen worden."));
+    reader.readAsDataURL(file);
+  });
 }

@@ -1,7 +1,7 @@
 import { Star } from "lucide-react";
 
 export function Stars({ rating, size = 16 }: { rating: number | null; size?: number }) {
-  if (rating === null) return <span className="text-sm text-[var(--dim)]">Nog geen beoordelingen</span>;
+  if (rating === null) return <span className="text-sm text-dim">Nog geen beoordelingen</span>;
   return (
     <span className="inline-flex items-center gap-1" aria-label={`Gemiddelde score ${rating} van 5`}>
       <span className="flex" aria-hidden>
@@ -9,11 +9,11 @@ export function Stars({ rating, size = 16 }: { rating: number | null; size?: num
           <Star
             key={i}
             size={size}
-            className={i <= Math.round(rating) ? "fill-amber-400 text-amber-400" : "fill-none text-[var(--border)]"}
+            className={i <= Math.round(rating) ? "fill-amber-400 text-amber-400" : "fill-none text-border"}
           />
         ))}
       </span>
-      <span className="text-sm font-bold text-[var(--text)]">{rating.toFixed(1)}</span>
+      <span className="text-sm font-bold text-text">{rating.toFixed(1)}</span>
     </span>
   );
 }
@@ -29,11 +29,11 @@ export function StarPicker({ value, onChange }: { value: number; onChange: (v: n
           aria-checked={value === i}
           aria-label={`${i} ${i === 1 ? "ster" : "sterren"}`}
           onClick={() => onChange(i)}
-          className="rounded-lg p-1"
+          className="min-h-10 min-w-10 rounded-lg p-2"
         >
           <Star
             size={28}
-            className={i <= value ? "fill-amber-400 text-amber-400" : "fill-none text-[var(--border)]"}
+            className={i <= value ? "fill-amber-400 text-amber-400" : "fill-none text-border"}
           />
         </button>
       ))}

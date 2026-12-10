@@ -1,15 +1,18 @@
-/* Web-font slot: uncomment the line below and put your font there. A web-font
-   @import must come before the Tailwind import — an @import placed after any
-   other rule is a build error, and it is reported against a line number in the
-   expanded Tailwind output, far past the end of this file, so the message
-   cannot point you at the mistake. */
-/* @import url('https://fonts.googleapis.com/css2?family=Your+Font:wght@400..700&display=swap'); */
-/* NOTE (standalone): `tailwindcss-safe-area` staat niet in
-   standalone/package.json en is dus niet geïnstalleerd. De twee
-   safe-area-classes die App.tsx gebruikt, zijn hieronder lokaal
-   gedefinieerd met dezelfde betekenis als in dat pakket:
-   - `pb-safe`: padding-bottom tot onder de thuisbalk/notch.
-   - `bottom-safe-offset-4`: bottom = 1rem + safe-area-inset-bottom. */
+/* Design-systeem van de Boekingsapp (redesign, december 2026).
+ *
+ * Eén accentkleur (groen), rustige neutrale tinten, veel witruimte en
+ * zachte schaduwen — modern maar professioneel, geen felle kleuren of
+ * speelse elementen. Alle kleuren, afstanden en afrondingen leven hier
+ * als CSS-variabelen; de componenten gebruiken ze via de Tailwind-
+ * utilities die hieronder in @theme inline worden afgeleid
+ * (bg-accent, text-dim, border-border, rounded-card, shadow-card …).
+ * Daardoor volgt de donkere modus automatisch: dezelfde utilities,
+ * andere waarden.
+ *
+ * De eigen accentkleur van een zaak (batch 5) overschrijft --accent
+ * en --on-accent op haar bedrijfspagina; --accent-soft wordt via
+ * color-mix uit --accent afgeleid, dus die blijft ook dan kloppen. */
+
 @utility pb-safe {
   padding-bottom: env(safe-area-inset-bottom);
 }
@@ -39,40 +42,129 @@
   --text-5xl--line-height: 52px;
 }
 
+/* De utilities hieronder verwijzen naar de :root-variabelen, zodat ze
+   meebewegen met de donkere modus en met de eigen accentkleur van een
+   zaak. `inline` is daarvoor nodig: zonder inline zou Tailwind de
+   waarden vastzetten op het moment van bouwen. */
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-text: var(--text);
+  --color-dim: var(--dim);
+  --color-border: var(--border);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-soft: var(--accent-soft);
+  --color-on-accent: var(--on-accent);
+  --color-danger: var(--danger);
+  --color-danger-border: var(--danger-border);
+  --color-danger-bg: var(--danger-bg);
+  --color-warn: var(--warn);
+  --color-warn-border: var(--warn-border);
+  --color-warn-bg: var(--warn-bg);
+  --color-warn-text: var(--warn-text);
+  --radius-card: var(--radius-card);
+  --radius-panel: var(--radius-panel);
+  --radius-control: var(--radius-control);
+  --shadow-card: var(--shadow-card);
+  --shadow-lift: var(--shadow-lift);
+}
+
 :root {
   color-scheme: light dark;
-  --bg: #eef3ef;
+
+  /* Achtergrond en vlakken: koel, rustig groen-grijs. */
+  --bg: #f2f5f2;
   --surface: #ffffff;
+  --surface-2: #f7f9f7;
   --text: #17251d;
   --dim: #5c6f63;
-  --border: #d8e2d8;
+  --border: #d9e2d9;
+
+  /* Accent: diep groen. Wit erop heeft een contrast van 8,5:1. */
   --accent: #17573a;
+  --accent-hover: #0e4029;
+  --accent-soft: color-mix(in srgb, var(--accent) 10%, var(--surface));
   --on-accent: #ffffff;
+
+  /* Gevaar (annuleren/verwijderen): rood, altijd met achtergrond en
+     rand erbij, nooit alleen als tekstkleur. */
+  --danger: #b91c1c;
+  --danger-border: #eec2c2;
+  --danger-bg: #fdf0f0;
+
+  /* Waarschuwing (proefperiode, no-show): amber. */
   --warn: #d97706;
-  --radius: 16px;
-  --space-surface: var(--surface);
-  --space-surface-alt: var(--surface);
-  --space-muted: var(--dim);
-  --space-border: var(--border);
-  --space-accent: var(--accent);
+  --warn-border: #eccf9a;
+  --warn-bg: #fdf3e3;
+  --warn-text: #7c4a03;
+
+  /* Afronding: kaart 20px, binnenpaneel 16px, knop/veld 12px. */
+  --radius-card: 20px;
+  --radius-panel: 16px;
+  --radius-control: 12px;
+
+  /* Schaduwen: zacht en ondiep, nooit hard of fel. */
+  --shadow-card: 0 1px 2px rgb(23 37 29 / 0.05), 0 6px 20px rgb(23 37 29 / 0.06);
+  --shadow-lift: 0 12px 32px rgb(23 37 29 / 0.16);
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #10160f;
-    --surface: #1b241c;
+    --bg: #0e130e;
+    --surface: #1a231b;
+    --surface-2: #222d23;
     --text: #eef3ee;
     --dim: #9db3a4;
     --border: #2e3d31;
+
+    /* Lichter groen op donker: contrast met --surface is 6,5:1, met
+       --on-accent (#0b2417) als tekst erop 6,6:1. */
     --accent: #4cb782;
+    --accent-hover: #63c795;
     --on-accent: #0b2417;
+
+    --danger: #f87171;
+    --danger-border: #991b1b;
+    --danger-bg: #2a1515;
+
     --warn: #f0a44a;
+    --warn-border: #7c5a1e;
+    --warn-bg: #33240f;
+    --warn-text: #fde68a;
+
+    --shadow-card: 0 1px 2px rgb(0 0 0 / 0.3), 0 6px 20px rgb(0 0 0 / 0.35);
+    --shadow-lift: 0 12px 32px rgb(0 0 0 / 0.5);
   }
 }
 
-/* Phone tap targets: at least 32px tall. */
+/* Mobiel eerst: tikdoelen van minstens 32px; de belangrijke knoppen
+   krijgen via hun eigen klasse 44px (min-h-11). */
 @layer base {
+  html {
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  body {
+    background-color: var(--bg);
+    color: var(--text);
+  }
   button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
     min-height: 2rem;
+  }
+  /* Zichtbare focus: overal dezelfde, zodat toetsenbordgebruikers
+     altijd zien waar ze zijn. */
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  ::selection {
+    background-color: var(--accent);
+    color: var(--on-accent);
+  }
+  /* Ruime, leesbare tekst in invoervelden op kleine schermen. */
+  input, select, textarea {
+    font-size: 1rem;
   }
 }

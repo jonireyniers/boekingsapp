@@ -229,6 +229,18 @@ export function hmOf(minutes: number): string {
   return `${p(Math.floor(minutes / 60))}:${p(minutes % 60)}`;
 }
 
+const hmOfMsFmt = new Intl.DateTimeFormat("nl-BE", {
+  timeZone: TZ,
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+
+/** "16:00" voor een epoch-ms (Brusselse wandklok). */
+export function hmOfMs(ms: number): string {
+  return hmOfMsFmt.format(new Date(ms));
+}
+
 // --- Availability -------------------------------------------------------------
 
 export interface OpeningWindow {
@@ -279,6 +291,77 @@ export interface BlockedSpan {
  *  automatisch over, ook voor "Eerst vrij" en de chat. */
 export function closureToBlockedSpan(startDate: string, endDate: string): BlockedSpan {
   return { startsAtMs: brusselsToMs(startDate, 0), endsAtMs: brusselsToMs(endDate, 24 * 60) };
+}
+
+// --- Belgische feestdagen --------------------------------------------------------
+// Vaste feestdagen (zelfde datum elk jaar) + beweeglijke feestdagen rond
+// Pasen (Paasmaandag, Hemelvaart, Pinkstermaandag). Dit is de wettelijke
+// Belgische lijst; verandert België de lijst, dan moet deze functie
+// aangevuld worden — de beweeglijke data worden elk jaar opnieuw
+// berekend met de computus hieronder, die hoeven nooit handmatig bij.
+
+export interface BelgianHoliday {
+  /** "YYYY-MM-DD" (Brussels). */
+  date: string;
+  label: string;
+}
+
+/** Paaszondag (Gregoriaanse computus, anoniem algoritme). */
+export function easterSundayDate(year: number): { y: number; mo: number; d: number } {
+  const a = year % 19;
+  const b = Math.floor(year / 100);
+  const c = year % 100;
+  const d = Math.floor(b / 4);
+  const e = b % 4;
+  const f = Math.floor((b + 8) / 25);
+  const g = Math.floor((b - f + 1) / 3);
+  const h = (19 * a + b - d - g + 15) % 30;
+  const i = Math.floor(c / 4);
+  const k = c % 4;
+  const l = (32 + 2 * e + 2 * i - h - k) % 7;
+  const m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const month = Math.floor((h + l - 7 * m + 114) / 31);
+  const day = ((h + l - 7 * m + 114) % 31) + 1;
+  return { y: year, mo: month, d: day };
+}
+
+/** Alle Belgische feestdagen van een jaar, gesorteerd op datum. */
+export function belgianHolidays(year: number): BelgianHoliday[] {
+  const p = (n: number) => String(n).padStart(2, "0");
+  const fixed = (mo: number, d: number, label: string): BelgianHoliday => ({
+    date: `${year}-${p(mo)}-${p(d)}`,
+    label,
+  });
+  const easter = easterSundayDate(year);
+  const easterStr = `${easter.y}-${p(easter.mo)}-${p(easter.d)}`;
+  const list: BelgianHoliday[] = [
+    fixed(1, 1, "Nieuwjaar"),
+    { date: addDays(easterStr, 1), label: "Paasmaandag" },
+    fixed(5, 1, "Dag van de Arbeid"),
+    { date: addDays(easterStr, 39), label: "O.L.H. Hemelvaart" },
+    { date: addDays(easterStr, 50), label: "Pinkstermaandag" },
+    fixed(7, 21, "Nationale feestdag"),
+    fixed(8, 15, "O.L.V. Hemelvaart"),
+    fixed(11, 1, "Allerheiligen"),
+    fixed(11, 11, "Wapenstilstand"),
+    fixed(12, 25, "Kerstmis"),
+  ];
+  return list.sort((a, b) => (a.date < b.date ? -1 : 1));
+}
+
+/** De eerstvolgende feestdagen vanaf een datum (inclusief die dag),
+ *  maximaal `count` stuks. Kijkt in het huidige en het volgende jaar,
+ *  zodat de lijst nooit leegloopt rond de jaarwisseling. */
+export function upcomingBelgianHolidays(fromDateStr: string, count: number): BelgianHoliday[] {
+  const out: BelgianHoliday[] = [];
+  const year = Number(fromDateStr.slice(0, 4));
+  for (const y of [year, year + 1]) {
+    for (const h of belgianHolidays(y)) {
+      if (h.date >= fromDateStr) out.push(h);
+      if (out.length >= count) return out;
+    }
+  }
+  return out;
 }
 
 function overlaps(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
