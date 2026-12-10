@@ -1171,6 +1171,11 @@ export function fuzzyIncludes(text: string, keywords: string[]): boolean {
 
 // --- Medewerkersvoorkeur ("bij Emma") ----------------------------------------
 
+/** Woorden die nooit een voornaam van een medewerker zijn. Ze kunnen
+ *  wel achter "bij"/"met"/"door" staan in een gewone zin ("met iets
+ *  ontspannends", "met twee personen", "met korting") — zonder deze
+ *  lijst zou de chat ze als medewerker lezen en antwoorden met "Ik ken
+ *  geen medewerker met de naam 'Iets'". */
 const STAFF_HINT_STOPWORDS = new Set([
   "de",
   "het",
@@ -1184,7 +1189,59 @@ const STAFF_HINT_STOPWORDS = new Set([
   "dezelfde",
   "eerste",
   "beste",
+  "iets",
+  "iemand",
+  "iedereen",
+  "niemand",
+  "alles",
+  "wat",
+  "wie",
+  "leuk",
+  "leuke",
+  "leuks",
+  "ontspannend",
+  "ontspannends",
+  "fijn",
+  "fijne",
+  "fijns",
+  "lekkers",
+  "twee",
+  "drie",
+  "vier",
+  "vijf",
+  "zes",
+  "zeven",
+  "acht",
+  "negen",
+  "tien",
+  "korting",
+  "actie",
+  "cadeau",
+  "cadeaubon",
+  "auto",
+  "fiets",
 ]);
+
+/** Beoordeelt of een woord een medewerkersnaam kan zijn. Geeft de
+ *  genormaliseerde voornaam terug, of null. Een woord telt alleen als
+ *  medewerker als het (a) niet in de stoplijst staat, en (b) een bekende
+ *  voornaam is (kleine letters toegestaan, bv. "bij emma"), of (c) met
+ *  een hoofdletter in de oorspronkelijke tekst staat (bv. "bij Piet":
+ *  onbekende naam, de chat vraagt dan door). Een gewoon woord in kleine
+ *  letters ("met iets") wordt dus stil genegeerd. Zonder bekende
+ *  voornamen geldt alleen de hoofdletterregel. */
+export function normalizeStaffHint(raw: string, knownFirstNames?: string[]): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const name = normalizeText(trimmed);
+  if (STAFF_HINT_STOPWORDS.has(name)) return null;
+  if (knownFirstNames) {
+    const known = new Set(knownFirstNames.map((n) => normalizeText(n)));
+    if (known.has(name)) return name;
+  }
+  if (/^[A-ZÀ-Ÿ]/.test(trimmed)) return name;
+  return null;
+}
 
 /** Medewerkerwissel bij het verzetten (batch 7): de naam na "naar",
  *  "bij", "met" of "door" in een beheerszin ("verzet mijn afspraak naar
@@ -1208,15 +1265,16 @@ export function parseManageStaffHint(text: string, firstNames: string[]): string
 /** Haalt een medewerkersnaam uit "bij Emma" / "liefst bij Lotte" / "met
  *  Sophie". Geeft de genormaliseerde voornaam terug, of null. "Bij
  *  dezelfde kapper als vorige keer" is geen naam (geen geschiedenis) en
- *  geeft null: de chat negeert die wens dan stil. */
-export function parseStaffHint(text: string): string | null {
-  const lower = text.toLowerCase();
-  if (/\bdezelfde\b/.test(lower) && /\b(kapper|medewerker)\b/.test(lower)) return null;
-  const m = lower.match(/\b(?:graag bij|liefst bij|bij|met|door)\s+([a-zà-ÿ][a-zà-ÿ]+)/);
+ *  geeft null: de chat negeert die wens dan stil. Een gewoon woord
+ *  ("met iets ontspannends") is ook geen naam: zie normalizeStaffHint.
+ *  Met bekende voornamen (uit de database) telt een naam in kleine
+ *  letters ook ("bij emma"); zonder die lijst geldt alleen de
+ *  hoofdletterregel. */
+export function parseStaffHint(text: string, knownFirstNames?: string[]): string | null {
+  if (/\bdezelfde\b/i.test(text) && /\b(kapper|medewerker)\b/i.test(text)) return null;
+  const m = text.match(/\b(?:graag bij|liefst bij|bij|met|door)\s+([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ]+)/i);
   if (!m?.[1]) return null;
-  const name = normalizeText(m[1]);
-  if (STAFF_HINT_STOPWORDS.has(name)) return null;
-  return name;
+  return normalizeStaffHint(m[1], knownFirstNames);
 }
 
 // --- Ja/nee-herkenning (gedeeld door beheer en alternatief-voorstel) ---------
@@ -1536,6 +1594,7 @@ export function parsePartySize(text: string): number | null {
 export function keywordExtract(
   messages: { role: "user" | "assistant"; content: string }[],
   base: AiState,
+  knownFirstNames?: string[],
 ): AiState {
   const next: AiState = { ...base };
   const userText = messages
@@ -1644,7 +1703,7 @@ export function keywordExtract(
   // het venster uit de eerdere beurten bewaard.
   const lastUser = [...messages].reverse().find((m) => m.role === "user");
   if (lastUser) {
-    const hint = parseStaffHint(lastUser.content);
+    const hint = parseStaffHint(lastUser.content, knownFirstNames);
     if (hint && hint !== next.staffNameHint) {
       next.staffNameHint = hint;
       next.staffId = null;
@@ -1685,7 +1744,12 @@ export function keywordExtract(
  *  regels; de rest blijft staan. Bij intent "other" verandert er
  *  niets. Een ongeldige behandeling of een datum buiten de 14-daagse
  *  horizon wordt genegeerd: de regels blijven dan gelden. */
-export function applyLlmIntent(state: AiState, intent: LlmIntent, nowMs: number): AiState {
+export function applyLlmIntent(
+  state: AiState,
+  intent: LlmIntent,
+  nowMs: number,
+  knownFirstNames?: string[],
+): AiState {
   if (intent.intent === "other") return state;
   let next: AiState = { ...state };
   const today = dateStrOf(brusselsDateOf(nowMs));
@@ -1735,9 +1799,12 @@ export function applyLlmIntent(state: AiState, intent: LlmIntent, nowMs: number)
     next.beforeMin = intent.beforeMin;
   }
 
-  // Medewerker: een nieuwe naam wist de opgeloste medewerker.
+  // Medewerker: een nieuwe naam wist de opgeloste medewerker. Een
+  // gewoon woord uit de LLM ("iets") is geen medewerker: zie
+  // normalizeStaffHint. Zonder bekende voornamen geldt alleen de
+  // hoofdletterregel, zodat bestaande aanroepen blijven werken.
   if (intent.staffName) {
-    const hint = normalizeText(intent.staffName.trim());
+    const hint = normalizeStaffHint(intent.staffName, knownFirstNames);
     if (hint && hint !== next.staffNameHint) {
       next.staffNameHint = hint;
       next.staffId = null;
@@ -2760,7 +2827,13 @@ const rebookBookingRequest = z.object({
  *  persoon voor wie geboekt werd, worden meegenomen. */
 async function rebookBooking(db: Db, rawArgs: unknown) {
   const args = rebookBookingRequest.parse(rawArgs);
-  const old = await findBookingForCustomer(db, { bookingId: args.bookingId, phone: args.phone });
+  const old = await findBookingForCustomer(db, {
+    bookingId: args.bookingId,
+    phone: args.phone,
+    // Opnieuw boeken mag ook vanaf een geannuleerde boeking: de knop
+    // staat in "Mijn boekingen" juist bij geannuleerde boekingen.
+    allowCancelled: true,
+  });
   const spec = await bookingSlotSpec(db, old);
   const biz = spec.biz;
   if (biz.status !== "actief") throw new Error("Deze zaak neemt momenteel geen boekingen aan.");
@@ -2890,10 +2963,14 @@ async function cancelMyBooking(db: Db, rawArgs: unknown): Promise<z.infer<typeof
 
 // --- Afspraak verzetten ----------------------------------------------------------
 
-/** Zoekt een bevestigde boeking via referentiecode, of via id + telefoon. */
-async function findBookingForCustomer(
+/** Zoekt een bevestigde boeking via referentiecode, of via id + telefoon.
+ *  Met allowCancelled mag de boeking ook geannuleerd zijn — dat is nodig
+ *  voor opnieuw boeken: de knop staat juist bij geannuleerde boekingen,
+ *  en een annulering moet een nieuwe boeking niet in de weg staan.
+ *  Verzetten en annuleren blijven een bevestigde boeking eisen. */
+export async function findBookingForCustomer(
   db: Db,
-  args: { referenceCode?: string; bookingId?: number; phone?: string },
+  args: { referenceCode?: string; bookingId?: number; phone?: string; allowCancelled?: boolean },
 ): Promise<BookingRow> {
   let row: BookingRow | undefined;
   if (args.referenceCode) {
@@ -2912,7 +2989,7 @@ async function findBookingForCustomer(
   } else {
     throw new Error("Geef je referentiecode of telefoonnummer op.");
   }
-  if (row.status !== "confirmed") throw new Error("Deze boeking is al geannuleerd.");
+  if (row.status !== "confirmed" && !args.allowCancelled) throw new Error("Deze boeking is al geannuleerd.");
   return row;
 }
 
@@ -3823,6 +3900,24 @@ async function listReviews(db: Db, rawArgs: unknown) {
  *  die de gevraagde dienst doet. names zijn alle voornamen (voor de vraag
  *  "Bij wie wil je terecht?"). Met hint null wordt alleen de namenlijst
  *  teruggegeven. */
+/** Voornamen van alle actieve medewerkers (zoals in de database),
+ *  voor de medewerkersherkenning in de chat: een hint in kleine
+ *  letters ("bij emma") telt alleen als het een bekende voornaam is.
+ *  Bij een databasefout geeft aiChat een lege lijst door, zodat de
+ *  herkenning terugvalt op de hoofdletterregel. */
+export async function listActiveStaffFirstNames(db: Db): Promise<string[]> {
+  const rows = await db
+    .select({ name: schema.staff.name })
+    .from(schema.staff)
+    .where(eq(schema.staff.active, true));
+  const names = new Set<string>();
+  for (const r of rows) {
+    const first = r.name.split(" ")[0];
+    if (first) names.add(first);
+  }
+  return [...names];
+}
+
 async function resolveStaff(
   db: Db,
   category: CategoryId,
@@ -4176,8 +4271,17 @@ async function aiChat(db: Db, rawArgs: unknown) {
     bookedFor: args.state?.bookedFor ?? null,
     pendingAlternative: args.state?.pendingAlternative ?? null,
   };
+  // Bekende medewerkersvoornamen voor de herkenning: een hint in kleine
+  // letters ("bij emma") telt alleen als het een bekende voornaam is;
+  // een gewoon woord ("met iets") wordt nooit een medewerker.
+  let knownStaffNames: string[] = [];
+  try {
+    knownStaffNames = await listActiveStaffFirstNames(db);
+  } catch {
+    knownStaffNames = [];
+  }
   // Deterministische extractie (geen LLM in de standalone-versie).
-  state = keywordExtract(args.messages, state);
+  state = keywordExtract(args.messages, state, knownStaffNames);
 
   const lastUser = [...args.messages].reverse().find((m) => m.role === "user");
   if (lastUser) state = applyExactMatch(state, lastUser.content);
@@ -4191,7 +4295,7 @@ async function aiChat(db: Db, rawArgs: unknown) {
   } catch {
     llmIntent = null;
   }
-  if (llmIntent) state = applyLlmIntent(state, llmIntent, Date.now());
+  if (llmIntent) state = applyLlmIntent(state, llmIntent, Date.now(), knownStaffNames);
 
   // Vaste voorkeuren van de klant (batch 7): alleen als standaardkeuze
   // invullen voor wat de klant nog niet zelf noemde.

@@ -7,9 +7,35 @@
     <!-- Empty inline icon: stops the browser fetching /favicon.ico. -->
     <link rel="icon" href="data:," />
     <title>Boekingsapp</title>
+    <!-- Kritieke stijl inline: de JS-bundel is groot, dus zonder dit
+         blijft de pagina enkele seconden zwart (donkere modus) of wit
+         tot de app start. De laadtekst in #root verdwijnt zodra React
+         de app aankoppelt. -->
+    <style>
+      html {
+        background-color: #f4f4f2;
+      }
+      .app-loading {
+        min-height: 100dvh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-family: system-ui, sans-serif;
+        color: #5b6b80;
+        font-size: 16px;
+      }
+      @media (prefers-color-scheme: dark) {
+        html {
+          background-color: #111418;
+        }
+        .app-loading {
+          color: #9aa5b1;
+        }
+      }
+    </style>
     <script src="/src/main.tsx" type="module"></script>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root"><div class="app-loading">Boekingsapp wordt geladen…</div></div>
   </body>
 </html>

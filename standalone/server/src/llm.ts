@@ -152,7 +152,7 @@ export function buildSystemPrompt(catalog: LlmCatalog, nowMs: number): string {
     '- timing: "zo snel mogelijk"=asap, "vandaag"=today, "morgen"=tomorrow, "overmorgen"=day_after_tomorrow, "volgende week"=next_week, "dit weekend"=weekend, "deze week"=this_week.',
     "- date: alleen voor één concrete dag als YYYY-MM-DD. Een weekdag vul je ALTIJD in als date, nooit als timing. Een weekdag is de eerstvolgende keer, vandaag niet meegerekend. \"morgen\" is timing, geen date.",
     "- Minuten vanaf middernacht: 16:00=960, 10:30=630. \"om 16 u\"=afterMin 960. \"na/vanaf 16 u\"=afterMin 960. \"voor/vóór 12 u\"=beforeMin 720. \"tussen 10 en 12 uur\"=afterMin 600, beforeMin 720. \"'s avonds\"=afterMin 1080. \"'s ochtends\"=beforeMin 720. \"'s middags\"=afterMin 720, beforeMin 1080.",
-    "- staffName: alleen een voornaam uit de lijst hierboven. refCode: 6 tekens letters/cijfers (\"morgen\" is geen code). name: alleen als de klant zijn naam zegt.",
+    "- staffName: alleen een voornaam uit de lijst hierboven, nooit een gewoon woord (zoals \"iets\", \"iemand\" of \"leuks\"). Staat er geen medewerker in het gesprek, vul dan null in. refCode: 6 tekens letters/cijfers (\"morgen\" is geen code). name: alleen als de klant zijn naam zegt.",
     "- partySize: aantal personen bij een restaurant (\"tafel voor 4 personen\"=4, \"met 2 personen\"=2). Anders null.",
     "- bookedFor: naam van de persoon voor wie de klant boekt (\"boek een knipbeurt voor mijn moeder\"=moeder, \"voor Jan\"=Jan). \"Voor mij\"/\"voor mezelf\" is geen bookedFor (null). Anders null.",
     "- Verzin nooit een datum, uur, zaak of medewerker. Staat er iets niet in het gesprek, vul dan null in.",

@@ -3,7 +3,7 @@
 // theme.css. Controleert dat het redesign-palet (licht én donker)
 // voldoet aan WCAG AA (minstens 4,5:1 voor gewone tekst) en dat de
 // accentkleur-helper van een zaak de leesbare tekstkleur kiest.
-import { accentTextColor } from "./lib";
+import { accentTextColor, displayAddress, formatHoursSummaryClient, type HoursRowView } from "./lib";
 
 let passed = 0;
 let failed = 0;
@@ -52,31 +52,31 @@ function checkPair(name: string, fg: string, bg: string) {
 }
 
 // Lichte modus (tokens uit theme.css)
-checkPair("licht: tekst op achtergrond", "#17251d", "#f2f5f2");
-checkPair("licht: dim op achtergrond", "#5c6f63", "#f2f5f2");
-checkPair("licht: dim op kaart", "#5c6f63", "#ffffff");
-checkPair("licht: accent op kaart", "#17573a", "#ffffff");
-checkPair("licht: wit op accent", "#ffffff", "#17573a");
-checkPair("licht: accent op accent-soft", "#17573a", mix("#17573a", "#ffffff", 10));
+checkPair("licht: tekst op achtergrond", "#1e293b", "#f4f4f2");
+checkPair("licht: dim op achtergrond", "#5b6b80", "#f4f4f2");
+checkPair("licht: dim op kaart", "#5b6b80", "#ffffff");
+checkPair("licht: accent op kaart", "#1e3a5f", "#ffffff");
+checkPair("licht: wit op accent", "#ffffff", "#1e3a5f");
+checkPair("licht: accent op accent-soft", "#1e3a5f", mix("#1e3a5f", "#ffffff", 10));
 checkPair("licht: gevaar op kaart", "#b91c1c", "#ffffff");
 checkPair("licht: gevaar op gevaar-achtergrond", "#b91c1c", "#fdf0f0");
 checkPair("licht: waarschuwingstekst op waarschuwingsachtergrond", "#7c4a03", "#fdf3e3");
 
 // Donkere modus (tokens uit theme.css)
-checkPair("donker: tekst op achtergrond", "#eef3ee", "#0e130e");
-checkPair("donker: dim op achtergrond", "#9db3a4", "#0e130e");
-checkPair("donker: dim op kaart", "#9db3a4", "#1a231b");
-checkPair("donker: accent op kaart", "#4cb782", "#1a231b");
-checkPair("donker: donkere tekst op accent", "#0b2417", "#4cb782");
-checkPair("donker: accent op accent-soft", "#4cb782", mix("#4cb782", "#1a231b", 10));
-checkPair("donker: gevaar op kaart", "#f87171", "#1a231b");
+checkPair("donker: tekst op achtergrond", "#e8ebee", "#111418");
+checkPair("donker: dim op achtergrond", "#9aa5b1", "#111418");
+checkPair("donker: dim op kaart", "#9aa5b1", "#1c2026");
+checkPair("donker: accent op kaart", "#7ea8d8", "#1c2026");
+checkPair("donker: donkere tekst op accent", "#101f33", "#7ea8d8");
+checkPair("donker: accent op accent-soft", "#7ea8d8", mix("#7ea8d8", "#1c2026", 10));
+checkPair("donker: gevaar op kaart", "#f87171", "#1c2026");
 checkPair("donker: gevaar op gevaar-achtergrond", "#f87171", "#2a1515");
 checkPair("donker: waarschuwingstekst op waarschuwingsachtergrond", "#fde68a", "#33240f");
 
 // --- Eigen accentkleur van een zaak: leesbare tekstkleur -----------------------
 
-check("accentTextColor: standaard groen licht -> wit", accentTextColor("#17573a") === "#ffffff");
-check("accentTextColor: standaard groen donker -> bijna-zwart", accentTextColor("#4cb782") === "#1a1a1a");
+check("accentTextColor: standaard blauw licht -> wit", accentTextColor("#1e3a5f") === "#ffffff");
+check("accentTextColor: standaard blauw donker -> bijna-zwart", accentTextColor("#7ea8d8") === "#1a1a1a");
 check("accentTextColor: paars -> wit", accentTextColor("#7b2d8b") === "#ffffff");
 check("accentTextColor: geel -> bijna-zwart", accentTextColor("#f5c518") === "#1a1a1a");
 check("accentTextColor: rood -> wit", accentTextColor("#c0392b") === "#ffffff");
@@ -85,11 +85,52 @@ check("accentTextColor: leeg -> wit (veilig)", accentTextColor("") === "#ffffff"
 
 // Voor elke van deze zaak-kleuren moet de gekozen tekstkleur ook echt
 // genoeg contrast hebben op die kleur (WCAG AA).
-for (const hex of ["#17573a", "#4cb782", "#7b2d8b", "#f5c518", "#c0392b", "#1f6feb", "#e67e22"]) {
+for (const hex of ["#1e3a5f", "#7ea8d8", "#7b2d8b", "#f5c518", "#c0392b", "#1f6feb", "#e67e22"]) {
   const fg = accentTextColor(hex);
   const ratio = contrast(fg, hex);
   check(`zaak-kleur ${hex} met tekst ${fg}`, ratio >= AA, `contrast ${ratio.toFixed(2)}:1 < ${AA}:1`);
 }
+
+// --- Adresweergave en compacte openingstijden (lib-helpers) -------------------
+
+check(
+  "displayAddress: adres met postcode+gemeente blijft zo",
+  displayAddress("Markt 12, 9160 Lokeren", "9160", "Lokeren") === "Markt 12, 9160 Lokeren",
+);
+check(
+  "displayAddress: straat alleen krijgt postcode+gemeente",
+  displayAddress("Markt 12", "9160", "Lokeren") === "Markt 12, 9160 Lokeren",
+);
+check(
+  "displayAddress: alleen gemeente ontbreekt",
+  displayAddress("Markt 12, 9160", "9160", "Lokeren") === "Markt 12, 9160, Lokeren",
+);
+check("displayAddress: geen postcode/gemeente", displayAddress("Markt 12", null, null) === "Markt 12");
+check(
+  "displayAddress: leeg adres geeft postcode+gemeente",
+  displayAddress("", "9160", "Lokeren") === "9160 Lokeren",
+);
+
+const testHours = new Map<number, HoursRowView[]>([
+  [1, [{ open: "09:00", close: "18:00", breakStart: null, breakEnd: null }]],
+  [2, [{ open: "09:00", close: "18:00", breakStart: null, breakEnd: null }]],
+  [3, [{ open: "09:00", close: "18:00", breakStart: null, breakEnd: null }]],
+  [4, [{ open: "09:00", close: "18:00", breakStart: null, breakEnd: null }]],
+  [5, [{ open: "09:00", close: "18:00", breakStart: null, breakEnd: null }]],
+  [6, [{ open: "09:00", close: "17:00", breakStart: null, breakEnd: null }]],
+]);
+check(
+  "formatHoursSummary: ma–vr samengevoegd, zo gesloten",
+  formatHoursSummaryClient(testHours) === "ma–vr 09:00–18:00, za 09:00–17:00, zo gesloten",
+);
+const testHoursPauze = new Map<number, HoursRowView[]>([
+  [1, [{ open: "09:00", close: "18:00", breakStart: "12:00", breakEnd: "13:00" }]],
+  [2, [{ open: "09:00", close: "18:00", breakStart: "12:00", breakEnd: "13:00" }]],
+]);
+check(
+  "formatHoursSummary: pauze blijft zichtbaar",
+  formatHoursSummaryClient(testHoursPauze) === "ma–di 09:00–18:00 (pauze 12:00–13:00), wo–zo gesloten",
+);
 
 // --- Afronding: kaart > paneel > knop ------------------------------------------
 

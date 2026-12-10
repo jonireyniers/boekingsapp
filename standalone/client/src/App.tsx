@@ -49,6 +49,7 @@ import {
   dashTitleCls,
   dateStrOfMs,
   dayChipLabel,
+  displayAddress,
   downloadIcs,
   euroInputToCents,
   fullDateFmt,
@@ -213,12 +214,12 @@ function CustomerView({ onConfirmed }: { onConfirmed: (b: Booking, noShowWarning
               role="tab"
               aria-selected={category?.id === c.id}
               onClick={() => setCategoryId(c.id)}
-              className={`overflow-hidden rounded-panel text-left transition ${
+              className={`relative overflow-hidden rounded-panel text-left transition ${
                 category?.id === c.id ? "ring-4 ring-white/70" : "opacity-80 hover:opacity-100"
               }`}
             >
               <img src={CATEGORY_IMAGES[c.id]} alt="" className="h-16 w-full object-cover sm:h-20" />
-              <span className="block bg-black/45 px-2 py-1.5 text-sm font-bold text-white -mt-9 relative">{c.label}</span>
+              <span className="absolute inset-x-0 bottom-0 bg-black/45 px-2 py-1.5 text-xs font-bold leading-tight text-white sm:text-sm">{c.label}</span>
             </button>
           ))}
         </div>
@@ -296,7 +297,7 @@ function CustomerView({ onConfirmed }: { onConfirmed: (b: Booking, noShowWarning
             <input
               name="bookedFor" maxLength={80}
               aria-label="Boek je voor iemand anders? (optioneel)"
-              placeholder="Boek je voor iemand anders? Bijvoorbeeld: mijn moeder"
+              placeholder="Bijv. mijn moeder"
               value={bookedFor}
               onChange={(e) => setBookedFor(e.target.value)}
               className="mt-2 w-full rounded-control border border-border px-3 py-2.5 text-base"
@@ -355,8 +356,7 @@ function CustomerView({ onConfirmed }: { onConfirmed: (b: Booking, noShowWarning
                 {priceLabel(f.priceCents) ? ` · ${priceLabel(f.priceCents)}` : ""} · {f.durationMin} min
               </p>
               <p className="flex items-center gap-1 text-sm text-dim">
-                <MapPin size={14} aria-hidden /> {f.businessAddress}
-                {f.city ? `, ${f.city}` : ""}
+                <MapPin size={14} aria-hidden /> {displayAddress(f.businessAddress, null, f.city)}
               </p>
               <button
                 className={`${ghostBtn} mt-3 w-full`}
@@ -553,17 +553,16 @@ function BusinessCard({
             </button>
           </h4>
           <p className="flex items-center gap-1 text-sm text-dim">
-            <MapPin size={14} aria-hidden /> {biz.address}
-            {biz.postcode ? `, ${biz.postcode}` : ""} {biz.city}
+            <MapPin size={14} aria-hidden /> {displayAddress(biz.address, biz.postcode, biz.city)}
           </p>
           {biz.blurb && <p className="mt-1 text-sm text-dim">{biz.blurb}</p>}
           <p className="mt-2 flex flex-wrap items-center gap-2">
             <Stars rating={biz.ratingAvg} />
-            <span className="text-sm text-dim">
-              {biz.reviewCount > 0
-                ? `${biz.reviewCount} ${biz.reviewCount === 1 ? "beoordeling" : "beoordelingen"}`
-                : "Nog geen beoordelingen"}
-            </span>
+            {biz.reviewCount > 0 && (
+              <span className="text-sm text-dim">
+                {`${biz.reviewCount} ${biz.reviewCount === 1 ? "beoordeling" : "beoordelingen"}`}
+              </span>
+            )}
           </p>
           {minPrice !== null && (
             <p className="mt-1 text-sm font-semibold text-text">Vanaf {priceLabel(minPrice)}</p>
@@ -710,10 +709,23 @@ function AiChat({ onConfirmed }: { onConfirmed: (b: Booking, noShowWarning?: str
 
       <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-3">
         {messages.length === 0 && (
-          <div className="rounded-panel bg-bg p-3 text-sm text-text">
-            Vertel me gewoon wat je wil boeken — bijvoorbeeld “ik wil morgen mijn haar laten knippen” — dan zoek ik de
-            eerste vrije plek bij een aangesloten zaak in de buurt.
-          </div>
+          <>
+            <div className="rounded-panel bg-bg p-3 text-sm text-text">
+              Vertel me gewoon wat je wil boeken — bijvoorbeeld “ik wil morgen mijn haar laten knippen” — dan zoek ik de
+              eerste vrije plek bij een aangesloten zaak in de buurt.
+            </div>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {["Ik wil morgen naar de kapper", "Wat kost knippen?", "Wat heb ik geboekt?"].map((q) => (
+                <button
+                  key={q}
+                  onClick={() => send(q)}
+                  className="min-h-11 rounded-full border border-accent px-3 py-2 text-sm font-semibold text-accent"
+                >
+                  {q}
+                </button>
+              ))}
+            </div>
+          </>
         )}
         <div className="grid gap-2">
           {messages.map((m, i) => (
@@ -2103,8 +2115,7 @@ function BusinessDashboard({ session, onLogout }: { session: Session; onLogout: 
         <div>
           <h3 className="text-2xl font-extrabold tracking-tight text-text">{biz.name}</h3>
           <p className="flex items-center gap-1 text-sm text-dim">
-            <MapPin size={14} aria-hidden /> {biz.address}
-            {biz.postcode ? `, ${biz.postcode}` : ""} {biz.city} · {biz.email}
+            <MapPin size={14} aria-hidden /> {displayAddress(biz.address, biz.postcode, biz.city)} · {biz.email}
           </p>
           <p className={`mt-2 inline-block rounded-full px-3 py-1 text-sm font-semibold ${inTrial ? "bg-warn-bg text-warn-text" : "bg-bg text-text"}`}>
             {inTrial
@@ -2436,20 +2447,20 @@ function BusinessDashboard({ session, onLogout }: { session: Session; onLogout: 
                       id="prof-accent"
                       type="color"
                       aria-label="Accentkleur kiezen"
-                      value={/^#[0-9a-fA-F]{6}$/.test(profile.accentColor) ? profile.accentColor : "#17573a"}
+                      value={/^#[0-9a-fA-F]{6}$/.test(profile.accentColor) ? profile.accentColor : "#1e3a5f"}
                       onChange={(e) => setProfile({ ...profile, accentColor: e.target.value })}
                       className="h-11 w-14 shrink-0 cursor-pointer rounded-lg border border-border bg-surface p-1"
                     />
                     <input
                       aria-label="Accentkleur als hexcode"
-                      placeholder="#17573a (leeg = standaard)"
+                      placeholder="#1e3a5f (leeg = standaard)"
                       maxLength={7}
                       value={profile.accentColor}
                       onChange={(e) => setProfile({ ...profile, accentColor: e.target.value })}
                       className={inputCls}
                     />
                   </div>
-                  <p className="mt-1 text-xs text-dim">Een geldige kleur ziet er zo uit: #RRGGBB, bijvoorbeeld #17573a. Laat leeg voor de standaardkleur.</p>
+                  <p className="mt-1 text-xs text-dim">Een geldige kleur ziet er zo uit: #RRGGBB, bijvoorbeeld #1e3a5f. Laat leeg voor de standaardkleur.</p>
                   {profile.accentColor.trim() !== "" && (
                     <p className="mt-2 inline-block rounded-lg px-3 py-1.5 text-sm font-bold" style={{ backgroundColor: profile.accentColor, color: accentTextColor(profile.accentColor) }}>
                       Voorbeeld van je kleur
@@ -2598,7 +2609,7 @@ export function App() {
   return (
     <div className="min-h-dvh bg-bg">
       <div />
-      <main className="mx-auto w-full max-w-3xl px-4 pb-28 pt-5 sm:pt-8">
+      <main className="mx-auto w-full max-w-3xl px-4 pb-32 pt-5 sm:pt-8">
         <p className="text-sm font-semibold text-accent">Kappers, restaurants en schoonheidssalons</p>
         <h1 className="mt-1 text-balance text-3xl font-extrabold tracking-tight text-text sm:text-4xl">
           Boekingsapp
@@ -2688,7 +2699,7 @@ export function App() {
           </div>
         )}
       </main>
-      <footer className="mx-auto mt-12 w-full max-w-3xl border-t border-border px-4 pb-8 pt-6 text-center text-sm text-dim">
+      <footer className="mx-auto mt-12 w-full max-w-3xl border-t border-border px-4 pb-32 pt-6 text-center text-sm text-dim">
         <p className="font-bold text-text">Boekingsapp</p>
         <p>Kappers, restaurants en schoonheidssalons — de eerste vrije plek bij jou in de buurt, zonder rondbellen.</p>
       </footer>

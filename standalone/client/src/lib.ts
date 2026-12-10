@@ -81,6 +81,50 @@ export function euroInputToCents(value: string): number | null {
 export const WEEKDAYS = ["Zondag", "Maandag", "Dinsdag", "Woensdag", "Donderdag", "Vrijdag", "Zaterdag"];
 export const DAY_ORDER = [1, 2, 3, 4, 5, 6, 0];
 
+/** Compacte openingsuren, bv. "ma–vr 09:00–18:00, za 09:00–17:00,
+ *  zo gesloten". Dagen met dezelfde uren worden samengevoegd —
+ *  dezelfde regels als de server (formatHoursSummary in actions.ts),
+ *  maar dan voor de uren zoals de client ze kent. */
+export interface HoursRowView {
+  open: string;
+  close: string;
+  breakStart: string | null;
+  breakEnd: string | null;
+}
+
+export function formatHoursSummaryClient(hoursByDay: Map<number, HoursRowView[]>): string {
+  const dayAbbr = ["zo", "ma", "di", "wo", "do", "vr", "za"];
+  const byDay = new Map<number, string>();
+  for (const wd of DAY_ORDER) {
+    const rows = hoursByDay.get(wd) ?? [];
+    byDay.set(
+      wd,
+      rows.length === 0
+        ? "gesloten"
+        : rows
+            .map(
+              (h) =>
+                `${h.open}–${h.close}${h.breakStart && h.breakEnd ? ` (pauze ${h.breakStart}–${h.breakEnd})` : ""}`,
+            )
+            .join(", "),
+    );
+  }
+  const groups: { idxs: number[]; text: string }[] = [];
+  DAY_ORDER.forEach((wd, i) => {
+    const text = byDay.get(wd)!;
+    const last = groups[groups.length - 1];
+    if (last && last.text === text && last.idxs[last.idxs.length - 1] === i - 1) last.idxs.push(i);
+    else groups.push({ idxs: [i], text });
+  });
+  return groups
+    .map((g) => {
+      const days = g.idxs.map((i) => dayAbbr[DAY_ORDER[i]!]!);
+      const dayText = days.length === 1 ? days[0]! : `${days[0]}–${days[days.length - 1]}`;
+      return `${dayText} ${g.text}`;
+    })
+    .join(", ");
+}
+
 export const inputCls =
   "w-full rounded-control border border-border bg-surface px-3 py-2.5 text-base text-text outline-none transition focus:border-accent focus:ring-2 focus:ring-accent/20";
 export const labelCls = "mb-1 block text-sm font-semibold text-text";
@@ -230,6 +274,21 @@ export function routeUrlFor(address: string, postcode?: string | null, city?: st
   if (!addr) return null;
   const parts = [addr, postcode?.trim(), city?.trim()].filter((p) => p);
   return `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(parts.join(", "))}`;
+}
+
+/** Adres zoals het getoond wordt: het adresveld bevat vaak postcode
+ *  en gemeente al ("Markt 12, 9160 Lokeren"), dus die worden alleen
+ *  toegevoegd als ze er nog niet in staan — anders staat de gemeente
+ *  er dubbel. */
+export function displayAddress(address: string, postcode?: string | null, city?: string | null): string {
+  const addr = address.trim();
+  if (!addr) return [postcode?.trim(), city?.trim()].filter((p) => p).join(" ");
+  const missing: string[] = [];
+  const pc = postcode?.trim() ?? "";
+  const ct = city?.trim() ?? "";
+  if (pc && !addr.includes(pc)) missing.push(pc);
+  if (ct && !addr.toLowerCase().includes(ct.toLowerCase())) missing.push(ct);
+  return missing.length > 0 ? `${addr}, ${missing.join(" ")}` : addr;
 }
 
 // --- Vaste voorkeuren van de klant (batch 7, localStorage) --------------------

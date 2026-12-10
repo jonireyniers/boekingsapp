@@ -10,6 +10,8 @@ import {
   clearCustomerPreferences,
   dayChipLabel,
   discountedPriceCentsClient,
+  displayAddress,
+  formatHoursSummaryClient,
   fullDateFmt,
   ghostBtn,
   inputCls,
@@ -20,7 +22,6 @@ import {
   saveCustomerPreferences,
   timeFmt,
   todayStr,
-  WEEKDAYS,
   type CustomerPreferences,
 } from "../lib";
 import { formatReviewDate, Stars } from "./Stars";
@@ -297,8 +298,7 @@ export function BusinessPage({
       </div>
       <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-dim">
         <span className="flex items-center gap-1">
-          <MapPin size={14} aria-hidden /> {biz.address}
-          {biz.postcode ? `, ${biz.postcode}` : ""} {biz.city}
+          <MapPin size={14} aria-hidden /> {displayAddress(biz.address, biz.postcode, biz.city)}
         </span>
       </p>
       <p className="mt-1 flex flex-wrap items-center gap-2">
@@ -325,7 +325,7 @@ export function BusinessPage({
                 : busyLevel.level === "normaal"
                   ? "bg-amber-500"
                   : busyLevel.level === "rustig"
-                    ? "bg-emerald-500"
+                    ? "bg-accent"
                     : "bg-gray-400"
             }`}
           />
@@ -589,6 +589,27 @@ export function BusinessPage({
             })}
           </div>
 
+          {/* Naam en telefoon staan boven de tijdsloten: vrije slots
+              zijn pas actief als ze zijn ingevuld. */}
+          <p className={`${labelCls} mt-4`}>Jouw naam en telefoonnummer</p>
+          <div className="mt-1 grid gap-2 sm:grid-cols-2">
+            <input
+              aria-label="Jouw naam"
+              placeholder="Jouw naam"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              className={inputCls}
+            />
+            <input
+              aria-label="Jouw telefoonnummer"
+              placeholder="Telefoonnummer"
+              inputMode="tel"
+              value={phone}
+              onChange={(e) => setPhone(e.target.value)}
+              className={inputCls}
+            />
+          </div>
+
           <div className="mt-3 grid grid-cols-3 gap-2 sm:grid-cols-4">
             {slots.isLoading && <p className="col-span-full text-sm text-dim">Tijden laden…</p>}
             {!slots.isLoading && (slots.data?.slots ?? []).length === 0 && (
@@ -619,23 +640,6 @@ export function BusinessPage({
             ))}
           </div>
 
-          <div className="mt-3 grid gap-2 sm:grid-cols-2">
-            <input
-              aria-label="Jouw naam"
-              placeholder="Jouw naam"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              className={inputCls}
-            />
-            <input
-              aria-label="Jouw telefoonnummer"
-              placeholder="Telefoonnummer"
-              inputMode="tel"
-              value={phone}
-              onChange={(e) => setPhone(e.target.value)}
-              className={inputCls}
-            />
-          </div>
           <input
             aria-label="Wens bij je boeking (optioneel)"
             placeholder="Wens? Bijvoorbeeld: graag geen föhn"
@@ -646,7 +650,7 @@ export function BusinessPage({
           />
           <input
             aria-label="Boek je voor iemand anders? (optioneel)"
-            placeholder="Boek je voor iemand anders? Bijvoorbeeld: mijn moeder"
+            placeholder="Bijv. mijn moeder"
             maxLength={80}
             value={bookedFor}
             onChange={(e) => setBookedFor(e.target.value)}
@@ -708,32 +712,14 @@ export function BusinessPage({
         </div>
       )}
 
-      {/* Openingsuren */}
+      {/* Openingsuren: gelijke dagen samengevouwen tot één bereik,
+          bv. "ma–vr 09:00–18:00, za 09:00–17:00, zo gesloten". */}
       <h4 className="mt-6 text-lg font-extrabold tracking-tight text-text">Openingsuren</h4>
-      <ul className="mt-2 grid gap-1 text-sm">
-        {[1, 2, 3, 4, 5, 6, 0].map((wd) => {
-          const rows = hoursByDay.get(wd) ?? [];
-          return (
-            <li key={wd} className="flex justify-between gap-3 border-b border-border pb-1 text-text">
-              <span className="font-semibold">{WEEKDAYS[wd]}</span>
-              <span className="text-right text-dim">
-                {rows.length === 0
-                  ? "Gesloten"
-                  : rows
-                      .map(
-                        (h) =>
-                          `${h.open}–${h.close}${h.breakStart && h.breakEnd ? ` (pauze ${h.breakStart}–${h.breakEnd})` : ""}`,
-                      )
-                      .join(" · ")}
-              </span>
-            </li>
-          );
-        })}
-      </ul>
+      <p className="mt-2 text-sm text-text">{formatHoursSummaryClient(hoursByDay)}</p>
 
       {/* Reviews */}
       <h4 className="mt-6 flex items-center gap-2 text-lg font-extrabold tracking-tight text-text">
-        <Star size={18} aria-hidden className="text-accent" /> Beoordelingen
+        <Star size={18} aria-hidden className="text-accent" /> Beoordelingen{" "}
         {biz.reviewCount > 0 && (
           <span className="text-sm font-semibold text-dim">
             ({biz.reviewCount} · gemiddeld {biz.ratingAvg?.toFixed(1) ?? "—"}/5)

@@ -1,13 +1,13 @@
 /* Design-systeem van de Boekingsapp (redesign, december 2026).
  *
- * Eén accentkleur (groen), rustige neutrale tinten, veel witruimte en
- * zachte schaduwen — modern maar professioneel, geen felle kleuren of
- * speelse elementen. Alle kleuren, afstanden en afrondingen leven hier
- * als CSS-variabelen; de componenten gebruiken ze via de Tailwind-
- * utilities die hieronder in @theme inline worden afgeleid
- * (bg-accent, text-dim, border-border, rounded-card, shadow-card …).
- * Daardoor volgt de donkere modus automatisch: dezelfde utilities,
- * andere waarden.
+ * Eén accentkleur (donkerblauw), rustige neutrale tinten, veel
+ * witruimte en zachte schaduwen — modern maar professioneel, geen
+ * felle kleuren of speelse elementen. Alle kleuren, afstanden en
+ * afrondingen leven hier als CSS-variabelen; de componenten gebruiken
+ * ze via de Tailwind-utilities die hieronder in @theme inline worden
+ * afgeleid (bg-accent, text-dim, border-border, rounded-card,
+ * shadow-card …). Daardoor volgt de donkere modus automatisch:
+ * dezelfde utilities, andere waarden.
  *
  * De eigen accentkleur van een zaak (batch 5) overschrijft --accent
  * en --on-accent op haar bedrijfspagina; --accent-soft wordt via
@@ -74,17 +74,18 @@
 :root {
   color-scheme: light dark;
 
-  /* Achtergrond en vlakken: koel, rustig groen-grijs. */
-  --bg: #f2f5f2;
+  /* Achtergrond en vlakken: neutraal, zacht warmgrijs. */
+  --bg: #f4f4f2;
   --surface: #ffffff;
-  --surface-2: #f7f9f7;
-  --text: #17251d;
-  --dim: #5c6f63;
-  --border: #d9e2d9;
+  --surface-2: #f7f7f4;
+  --text: #1e293b;
+  --dim: #5b6b80;
+  --border: #dde1e5;
 
-  /* Accent: diep groen. Wit erop heeft een contrast van 8,5:1. */
-  --accent: #17573a;
-  --accent-hover: #0e4029;
+  /* Accent: ingetogen donkerblauw. Wit erop heeft een contrast van
+     ongeveer 11,5:1. */
+  --accent: #1e3a5f;
+  --accent-hover: #16294a;
   --accent-soft: color-mix(in srgb, var(--accent) 10%, var(--surface));
   --on-accent: #ffffff;
 
@@ -106,24 +107,24 @@
   --radius-control: 12px;
 
   /* Schaduwen: zacht en ondiep, nooit hard of fel. */
-  --shadow-card: 0 1px 2px rgb(23 37 29 / 0.05), 0 6px 20px rgb(23 37 29 / 0.06);
-  --shadow-lift: 0 12px 32px rgb(23 37 29 / 0.16);
+  --shadow-card: 0 1px 2px rgb(15 23 42 / 0.05), 0 6px 20px rgb(15 23 42 / 0.06);
+  --shadow-lift: 0 12px 32px rgb(15 23 42 / 0.16);
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0e130e;
-    --surface: #1a231b;
-    --surface-2: #222d23;
-    --text: #eef3ee;
-    --dim: #9db3a4;
-    --border: #2e3d31;
+    --bg: #111418;
+    --surface: #1c2026;
+    --surface-2: #23282f;
+    --text: #e8ebee;
+    --dim: #9aa5b1;
+    --border: #2e343c;
 
-    /* Lichter groen op donker: contrast met --surface is 6,5:1, met
-       --on-accent (#0b2417) als tekst erop 6,6:1. */
-    --accent: #4cb782;
-    --accent-hover: #63c795;
-    --on-accent: #0b2417;
+    /* Lichter staalblauw op donker: contrast met --surface is ongeveer
+       6,7:1, met --on-accent (#101f33) als tekst erop ongeveer 6,8:1. */
+    --accent: #7ea8d8;
+    --accent-hover: #93b9e2;
+    --on-accent: #101f33;
 
     --danger: #f87171;
     --danger-border: #991b1b;
